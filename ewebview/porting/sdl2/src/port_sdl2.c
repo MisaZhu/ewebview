@@ -754,7 +754,24 @@ static void ek_set_pixel(void* ud, eweb_surface_t* h, int x, int y, uint32_t col
      * composite, so storing the 0xAARRGGBB word verbatim is both spec-correct
      * and symmetric with ek_get_pixel. */
     px = (uint32_t*)s->surf->pixels;
-    px[(size_t)y * (size_t)(s->surf->pitch / 4) + (size_t)x] = color;
+    /* A logical pixel covers a dpr x dpr device block. Writing only the block's
+     * top-left device pixel left the other (dpr^2-1) pixels transparent, so the
+     * composite's box-average diluted every canvas pixel to ~1/dpr^2 alpha and
+     * a fully-rendered WebGL map washed out to the page background grey. Fill
+     * the whole block (nearest-neighbour upscale) so reads / compositing see
+     * the intended colour at full strength. */
+    {
+        int d = (int)lroundf(s->dpr); if(d < 1) d = 1;
+        int pitch = s->surf->pitch / 4;
+        for(int by = 0; by < d; ++by) {
+            int yy = y + by; if(yy >= s->surf->h) break;
+            uint32_t* row = px + (size_t)yy * pitch;
+            for(int bx = 0; bx < d; ++bx) {
+                int xx = x + bx; if(xx >= s->surf->w) break;
+                row[xx] = color;
+            }
+        }
+    }
 }
 
 static uint32_t ek_get_pixel(void* ud, eweb_surface_t* h, int x, int y) {
@@ -773,6 +790,85 @@ static uint32_t ek_get_pixel(void* ud, eweb_surface_t* h, int x, int y) {
 }
 
 /* ---- blit ---------------------------------------------------------- */
+
+/* Hand-rolled scaled blit on the raw ARGB8888 words. Needed because on
+ * sdl2-compat hosts (SDL2 API over SDL3) SDL_BlitScaled samples a stale
+ * SDL3-side buffer for surfaces whose pixels were written directly - the GL
+ * flush's setpx path - and returns success while compositing zero pixels
+ * (amap's dpr2 map canvas stayed page-gray through every SDL stretch path,
+ * while isolated SDL2/compat repros stayed green). Resample + blend here:
+ *   blend == 0: straight copy of the sampled word (ek_blit semantics),
+ *   blend == 1: src-over with the per-call alpha modulation.
+ * An exact 2:1 downscale (the dpr2 canvas composite) box-averages 2x2 cells;
+ * every other ratio nearest-neighbour samples. dst->clip_rect (kept in sync
+ * by set_clip) and the surface bounds clip the write. Returns 0 when either
+ * surface is not ARGB8888 so the caller can fall back to SDL. */
+static int sdl2_blit_scaled_manual(SDL_Surface* ss, const SDL_Rect* sr,
+                                   SDL_Surface* ds, const SDL_Rect* dr,
+                                   uint8_t alpha, int blend) {
+    const uint32_t* sp;
+    uint32_t* dp;
+    size_t srow, drow;
+    int x0, y0, x1, y1, x, y, exact2;
+    if(ss->format->format != SDL_PIXELFORMAT_ARGB8888 ||
+       ds->format->format != SDL_PIXELFORMAT_ARGB8888) return 0;
+    if(sr->w <= 0 || sr->h <= 0 || dr->w <= 0 || dr->h <= 0) return 1;
+    x0 = dr->x; y0 = dr->y; x1 = dr->x + dr->w; y1 = dr->y + dr->h;
+    if(x0 < ds->clip_rect.x) x0 = ds->clip_rect.x;
+    if(y0 < ds->clip_rect.y) y0 = ds->clip_rect.y;
+    if(x1 > ds->clip_rect.x + ds->clip_rect.w) x1 = ds->clip_rect.x + ds->clip_rect.w;
+    if(y1 > ds->clip_rect.y + ds->clip_rect.h) y1 = ds->clip_rect.y + ds->clip_rect.h;
+    if(x0 < 0) x0 = 0;
+    if(y0 < 0) y0 = 0;
+    if(x1 > ds->w) x1 = ds->w;
+    if(y1 > ds->h) y1 = ds->h;
+    if(x0 >= x1 || y0 >= y1) return 1;
+    sp = (const uint32_t*)ss->pixels;
+    dp = (uint32_t*)ds->pixels;
+    srow = (size_t)(ss->pitch / 4);
+    drow = (size_t)(ds->pitch / 4);
+    exact2 = (sr->w == 2 * dr->w && sr->h == 2 * dr->h);
+    for(y = y0; y < y1; ++y) {
+        int sy = sr->y + (int)((int64_t)(y - dr->y) * sr->h / dr->h);
+        const uint32_t* srowp;
+        uint32_t* drowp = dp + (size_t)y * drow;
+        if(sy < 0) sy = 0;
+        if(sy >= ss->h) sy = ss->h - 1;
+        srowp = sp + (size_t)sy * srow;
+        for(x = x0; x < x1; ++x) {
+            int sx = sr->x + (int)((int64_t)(x - dr->x) * sr->w / dr->w);
+            uint32_t s;
+            unsigned a, da, inv, oa, r, g, b;
+            if(sx < 0) sx = 0;
+            if(sx >= ss->w) sx = ss->w - 1;
+            if(exact2 && sx + 1 < ss->w && sy + 1 < ss->h) {
+                /* 2x2 box average, straight-alpha channels */
+                uint32_t s00 = srowp[sx], s01 = srowp[sx + 1];
+                uint32_t s10 = srowp[sx + srow], s11 = srowp[sx + srow + 1];
+                unsigned aa = ((s00 >> 24) + (s01 >> 24) + (s10 >> 24) + (s11 >> 24)) / 4;
+                unsigned rr = (((s00 >> 16) & 255) + ((s01 >> 16) & 255) + ((s10 >> 16) & 255) + ((s11 >> 16) & 255)) / 4;
+                unsigned gg = (((s00 >> 8) & 255) + ((s01 >> 8) & 255) + ((s10 >> 8) & 255) + ((s11 >> 8) & 255)) / 4;
+                unsigned bb = ((s00 & 255) + (s01 & 255) + (s10 & 255) + (s11 & 255)) / 4;
+                s = (aa << 24) | (rr << 16) | (gg << 8) | bb;
+            } else {
+                s = srowp[sx];
+            }
+            if(!blend) { drowp[x] = s; continue; }   /* verbatim copy, alpha included */
+            a = ((s >> 24) * (unsigned)alpha) / 255u;
+            if(a == 0) continue;
+            if(a == 255) { drowp[x] = 0xFF000000u | (s & 0x00FFFFFFu); continue; }
+            da = drowp[x] >> 24;
+            inv = 255u - a;
+            oa = a + (da * inv) / 255u;
+            if(oa == 0) { drowp[x] = 0; continue; }
+            r = (((s >> 16) & 255) * a + ((drowp[x] >> 16) & 255) * da * inv / 255u) / oa;
+            g = (((s >> 8) & 255) * a + ((drowp[x] >> 8) & 255) * da * inv / 255u) / oa;
+            b = ((s & 255) * a + (drowp[x] & 255) * da * inv / 255u) / oa;
+            drowp[x] = (oa << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+    return 1;
+}
 
 /* Copy a libsvg raster (straight-alpha ARGB8888, packed rows) into a fresh
  * SDL surface of the same size; NULL on alloc failure (caller frees img). */
@@ -857,7 +953,7 @@ static void ek_blit(void* ud, eweb_surface_t* src_h, int sx, int sy, int sw, int
     SDL_SetSurfaceBlendMode(src->surf, SDL_BLENDMODE_NONE);
     if(sr.w == dr.w && sr.h == dr.h)
         SDL_BlitSurface(src->surf, &sr, dst->surf, &dr);
-    else
+    else if(!sdl2_blit_scaled_manual(src->surf, &sr, dst->surf, &dr, 255, 0))
         SDL_BlitScaled(src->surf, &sr, dst->surf, &dr);
 }
 
@@ -875,9 +971,10 @@ static void ek_blit_fit_alpha(void* ud, eweb_surface_t* src_h, int sx, int sy, i
      * dst rect in the destination's device pixels. */
     sr.x = sdl2_sp(src, sx); sr.y = sdl2_sp(src, sy); sr.w = sdl2_sp(src, sw); sr.h = sdl2_sp(src, sh);
     dr.x = sdl2_sp(dst, dx); dr.y = sdl2_sp(dst, dy); dr.w = sdl2_sp(dst, dw); dr.h = sdl2_sp(dst, dh);
-    /* SVG scaled off its intrinsic size: vector re-raster at the dst device
-     * size (the whole point of SVG being resolution-independent), blended
-     * src-over like the bitmap path below. */
+    if(getenv("EWEB_CVDBG") != NULL && dr.w > 1000)
+        fprintf(stderr, "[bfa] sr=%d,%d %dx%d dr=%d,%d %dx%d srcdpr=%.2f dstdpr=%.2f srcwh=%dx%d alpha=%d\n",
+                sr.x, sr.y, sr.w, sr.h, dr.x, dr.y, dr.w, dr.h,
+                src->dpr, dst->dpr, src->surf->w, src->surf->h, (int)alpha);
     if((sr.w != dr.w || sr.h != dr.h) && sdl2_svg_full_src(src, &sr)) {
         SDL_Surface* vec = sdl2_svg_surface_at(src, dr.w, dr.h);
         if(vec) {
@@ -893,6 +990,28 @@ static void ek_blit_fit_alpha(void* ud, eweb_surface_t* src_h, int sx, int sy, i
      * alpha before the blend, which is exactly the HAL's "alpha 0..255"
      * contract. Restore alpha=255 afterwards so the src surface stays usable
      * for subsequent un-modulated blits. */
+    if(sr.w == dr.w && sr.h == dr.h) {
+        SDL_SetSurfaceBlendMode(src->surf, SDL_BLENDMODE_BLEND);
+        SDL_SetSurfaceAlphaMod(src->surf, alpha);
+        SDL_BlitSurface(src->surf, &sr, dst->surf, &dr);
+        SDL_SetSurfaceAlphaMod(src->surf, 255);
+        return;
+    }
+    /* Scaled src-over: resample + blend by hand on the pixel words (see
+     * sdl2_blit_scaled_manual - SDL_BlitScaled composites zero pixels for
+     * directly-written surfaces on sdl2-compat hosts). Fall back to SDL only
+     * for non-ARGB8888 formats, which the port never creates today. */
+    if(sdl2_blit_scaled_manual(src->surf, &sr, dst->surf, &dr, alpha, 1)) {
+        if(getenv("EWEB_CVDBG") != NULL && dr.w > 1000) {
+            uint32_t* sp = (uint32_t*)src->surf->pixels;
+            uint32_t* dp = (uint32_t*)dst->surf->pixels;
+            fprintf(stderr, "[bfa-manual] sr=%d,%d %dx%d dr=%d,%d %dx%d src=%08x dst=%08x\n",
+                    sr.x, sr.y, sr.w, sr.h, dr.x, dr.y, dr.w, dr.h,
+                    sp[(size_t)(src->surf->h / 2) * (src->surf->pitch / 4) + src->surf->w / 2],
+                    dp[(size_t)(dr.y + dr.h / 2) * (dst->surf->pitch / 4) + dr.x + dr.w / 2]);
+        }
+        return;
+    }
     SDL_SetSurfaceBlendMode(src->surf, SDL_BLENDMODE_BLEND);
     SDL_SetSurfaceAlphaMod(src->surf, alpha);
     SDL_BlitScaled(src->surf, &sr, dst->surf, &dr);
@@ -2317,6 +2436,12 @@ static bool ek_net_request(void* ud, const char* url, const char* method,
     body = HttpsResponseReadBody(response, &body_size);
     resp->status    = HttpsResponseGetStatusCode(response);
     resp->error     = HttpsResponseError(response);
+    /* DIAG (temp, EWEB_NETDBG): transport-level failure reason (status -1). */
+    if(resp->error && getenv("EWEB_NETDBG") != NULL) {
+        const char* em = HttpsResponseGetErrorMsg(response);
+        fprintf(stderr, "[netdbg] REQ-ERR url=%s status=%d msg=%s\n",
+                url, (int)resp->status, em ? em : "-");
+    }
     resp->body      = (uint8_t*)body;   /* response-owned; freed with it */
     resp->body_size = (body && body_size > 0) ? body_size : 0;
     resp->native    = st;

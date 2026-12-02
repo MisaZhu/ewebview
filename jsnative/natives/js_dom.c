@@ -392,6 +392,7 @@ static var_t* native_document_set_title(vm_t* vm, var_t* env, void* data) {
 
 /* Forward: build an Element wrapper var around an opaque handle. */
 static var_t* wrap_element(vm_t* vm, js_element_t el);
+static var_t* wrap_fragment(vm_t* vm, js_element_t el);
 
 static var_t* native_document_getElementById(vm_t* vm, var_t* env, void* data) {
     js_dom_state* st = state_any(vm, data);
@@ -553,6 +554,26 @@ static void js_html_interface_name(const char* tag, char* out, size_t outsz) {
     snprintf(out, outsz, "HTML%sElement", cap);
 }
 
+/* Unambiguous SVG child tags (lowercased, as el_get_tag reports them): none of
+ * these is an HTML tag, so the interface can be picked from the tag alone.
+ * Shared names (a/title/style/script) stay on the HTML chain - only the <svg>
+ * root's interface is load-bearing for instanceof checks (react-inlinesvg). */
+static bool svg_child_tag(const char* tg) {
+    static const char* kSvgTags[] = {
+        "path", "g", "circle", "rect", "line", "polyline", "polygon", "ellipse",
+        "text", "tspan", "textpath", "defs", "use", "symbol", "clippath", "mask",
+        "pattern", "marker", "lineargradient", "radialgradient", "stop",
+        "foreignobject", "desc", "metadata", "switch", "image", "animate",
+        "animatetransform", "animatemotion", "set", "mpath", "view", "filter",
+        "fegaussianblur", "feoffset", "femerge", "femergenode", "feblend",
+        "fecolormatrix", "fecomposite", "feflood", "feimage", "femorphology",
+        "fetile", "feturbulence", "cursor"
+    };
+    for(size_t i = 0; i < sizeof(kSvgTags) / sizeof(kSvgTags[0]); ++i)
+        if(strcmp(tg, kSvgTags[i]) == 0) return true;
+    return false;
+}
+
 static var_t* wrap_element(vm_t* vm, js_element_t el) {
     js_dom_state* st = state_from_vm(vm);
     if(st != NULL) {
@@ -618,9 +639,25 @@ static var_t* wrap_element(vm_t* vm, js_element_t el) {
                         if(sproto != NULL) var_set_prototype(obj, sproto);
                     }
                 }
+                /* SVG interfaces: react-inlinesvg gates on
+                 * `parsedRoot instanceof SVGSVGElement`, so the <svg> wrapper
+                 * must sit on the SVGSVGElement -> SVGElement -> Element chain
+                 * (linked in js_register_dom_natives), not HTMLElement. */
+                bool svg_root = (strcmp(tg, "svg") == 0);
+                bool svg_child = (!svg_root && svg_child_tag(tg));
+                if(svg_root || svg_child) {
+                    var_t* scls = var_find_own_member_var(vm->root,
+                                        svg_root ? "SVGSVGElement" : "SVGElement");
+                    if(scls != NULL) {
+                        var_t* sproto = var_get_prototype(scls);
+                        if(sproto != NULL) var_set_prototype(obj, sproto);
+                    }
+                }
                 if(tg[0] != 0) {
                     char brand[64];
                     js_html_interface_name(tg, brand, sizeof(brand));
+                    if(svg_root) snprintf(brand, sizeof(brand), "SVGSVGElement");
+                    else if(svg_child) snprintf(brand, sizeof(brand), "SVGElement");
                     vm->gc.gc_defer++;
                     node_t* btn = var_add(obj, SYMKEY_TOSTRINGTAG, var_new_str(vm, brand));
                     if(btn != NULL) { btn->invisable = 1; btn->be_unenumerable = 1; }
@@ -1805,6 +1842,74 @@ static int js_fire_timer(vm_t* vm, js_dom_state* st, int idx) {
     return 1;
 }
 
+/* Watched-iframe resize delivery. A size-watcher shim (amap's watchSize)
+ * creates a 100%x100% iframe, parks `contentWindow.onresize = readSize` on
+ * its onload, and relies on the browser firing resize at that window when
+ * the container's layout box changes. The engine has no nested documents,
+ * so approximate the delivery here: every iframe whose contentWindow was
+ * materialised (native_el_get_contentWindow stashed @@cw on the wrapper) is
+ * re-measured each poll; when its client box differs from the last reading,
+ * invoke the window's onresize property handler. The first reading seeds
+ * the baseline without firing - the shim already read the size itself when
+ * it installed the handler. Only cached wrappers are scanned (a script can
+ * only watch an iframe it holds), so the walk stays bounded by the el_cache.
+ * Returns how many handlers ran. */
+static int js_dom_poll_iframe_resize(vm_t* vm, js_dom_state* st) {
+    if(st == NULL || st->cb.el_get_tag == NULL) return 0;
+    if(st->cb.el_get_client_size == NULL && st->cb.el_get_rect == NULL) return 0;
+    int fired = 0;
+    for(int i = 0; i < st->el_cache_len; ++i) {
+        js_element_t el = st->el_cache[i].handle;
+        var_t* wrap = st->el_cache[i].obj;
+        if(el == NULL || wrap == NULL) continue;
+        var_t* cw = var_find_own_member_var(wrap, "@@cw");
+        if(cw == NULL) continue;
+        if(st->cb.el_is_live != NULL && !st->cb.el_is_live(st->ctx, el)) continue;
+        char* tg = st->cb.el_get_tag(st->ctx, el);
+        bool is_frame = (tg != NULL &&
+                         (strcmp(tg, "iframe") == 0 || strcmp(tg, "frame") == 0));
+        if(tg != NULL) mario_free(tg);
+        if(!is_frame) continue;
+        int w = 0, h = 0;
+        if(st->cb.el_get_client_size != NULL)
+            st->cb.el_get_client_size(st->ctx, el, &w, &h);
+        else
+            st->cb.el_get_rect(st->ctx, el, NULL, NULL, &w, &h);
+        var_t* prev = var_find_own_member_var(cw, "@@cw_size");
+        int pw = 0, ph = 0;
+        if(prev != NULL && prev->is_array) {
+            node_t* nw = var_array_get(prev, 0);
+            node_t* nh = var_array_get(prev, 1);
+            pw = (nw != NULL) ? (int)var_get_int64(nw->var) : 0;
+            ph = (nh != NULL) ? (int)var_get_int64(nh->var) : 0;
+            if(pw == w && ph == h) continue;
+        }
+        vm->gc.gc_defer++;
+        var_t* sz = var_new_array(vm);
+        var_array_add(sz, var_new_int64(vm, w));
+        var_array_add(sz, var_new_int64(vm, h));
+        node_t* sn = var_add(cw, "@@cw_size", sz);
+        if(sn != NULL) { sn->invisable = 1; sn->be_unenumerable = 1; }
+        vm->gc.gc_defer--;
+        if(prev == NULL) continue;   /* seed the baseline, fire on CHANGE */
+        var_t* fn = var_find_member_var(cw, "onresize");
+        if(fn == NULL || !fn->is_func) continue;
+        /* Same job isolation as js_fire_timer: an escaping throw is reported
+         * and cleared, never leaked into the next callback. */
+        if(vm->propagating_err != NULL) vm_report_uncaught(vm);
+        var_t* args = var_new_array(vm);
+        var_t* r = call_m_func(vm, cw, fn, args);
+        if(vm->propagating_err != NULL) vm_report_uncaught(vm);
+        if(r != NULL) var_unref(r);
+        var_unref(args);
+        fired++;
+        if(getenv("EWEB_IFRAMEDBG") != NULL)
+            fprintf(stderr, "[iframedbg] resize el=%p %dx%d -> %dx%d fired\n",
+                    el, pw, ph, w, h);
+    }
+    return fired;
+}
+
 int js_dom_poll_timers(vm_t* vm, uint64_t now_ms) {
     js_dom_state* st = state_from_vm(vm);
     if(vm == NULL || st == NULL) return 0;
@@ -1858,8 +1963,16 @@ int js_dom_poll_timers(vm_t* vm, uint64_t now_ms) {
             continue;
         }
         due = -1;
+        /* Macrotasks run in insertion (id) order, mirroring the microtask scan
+         * above. The old lowest-SLOT scan let a self-rearming rAF whose callback
+         * outruns its 16 ms period (amap's render frame: 150-700 ms) stay due
+         * forever in a low slot and starve every later timer - page intervals,
+         * XHR/fetch completions, probe ticks - pegging the engine at 100% CPU
+         * with zero progress. FIFO by id gives each due task its turn. */
+        int best_macro = 0;
         for(int i = 0; i < JS_TIMER_MAX; ++i)
-            if(st->timers[i].active && !st->timers[i].microtask && st->timers[i].remaining_ms <= 0) { due = i; break; }
+            if(st->timers[i].active && !st->timers[i].microtask && st->timers[i].remaining_ms <= 0 &&
+               (due < 0 || st->timers[i].id < best_macro)) { due = i; best_macro = st->timers[i].id; }
         if(due < 0) break;
         fired += js_fire_timer(vm, st, due); n_macro++;
         if(js_dom_monotonic_ms() - slice_start >= SLICE_MS) break;
@@ -1904,6 +2017,9 @@ int js_dom_poll_timers(vm_t* vm, uint64_t now_ms) {
         }
     }
     js_reanchor_timers(vm, st);   /* drop fired one-shots from the GC anchor */
+    /* Layout-box changes reach scripts that watch an iframe's contentWindow
+     * (see js_dom_poll_iframe_resize); count those fires as activity too. */
+    fired += js_dom_poll_iframe_resize(vm, st);
     return fired;
 }
 
@@ -2263,13 +2379,47 @@ static var_t* native_document_createDocumentFragment(vm_t* vm, var_t* env, void*
     return wrap_element(vm, el);
 }
 
-/* document.createElementNS(ns, tag): this engine has no XML namespaces, and
- * every namespaced use on the Web is SVG/MathML whose local name is what the
- * layout engine keys off - so fold to a plain createElement of the local name
- * (the part after ':', if the caller passed a qualified name). */
+/* DOMParser.parseFromString(src, type): react-inlinesvg converts fetched SVG
+ * text through `new DOMParser().parseFromString(src, "text/html")`, then reads
+ * doc.querySelector("body > *") || doc.body.childNodes[0] and gates on
+ * `root instanceof SVGSVGElement`. The engine has no second document model,
+ * so parse into a detached fragment (the same create_fragment path innerHTML
+ * uses) and hand it back wearing a document surface: body/documentElement
+ * point at the fragment root itself, querySelector rides the fragment's. */
+static var_t* native_domparser_parseFromString(vm_t* vm, var_t* env, void* data) {
+    js_dom_state* st = state_any(vm, data);
+    var_t* args = get_func_args(env);
+    node_t* n0 = var_array_get(args, 0);
+    const char* src = (n0 != NULL) ? var_get_str(n0->var) : NULL;
+    if(st == NULL || src == NULL ||
+       st->cb.create_element == NULL || st->cb.el_set_html == NULL)
+        return var_new_null(vm);
+    js_element_t frag = st->cb.create_element(st->ctx, JS_FRAG_TAG);
+    if(frag == NULL) return var_new_null(vm);
+    st->cb.el_set_html(st->ctx, frag, src);
+    var_t* w = wrap_fragment(vm, frag);
+    if(w == NULL || w->type != V_OBJECT) return var_new_null(vm);
+    vm->gc.gc_defer++;
+    var_add(w, "body", w);            /* member nodes take their own refs */
+    var_add(w, "documentElement", w);
+    /* single-spa normalises script URLs through
+     * DOMParser(...).scripts[0].src - the detached document surface needs the
+     * same scripts collection the live document exposes. */
+    var_add(w, "scripts", query_elements(vm, st, frag, "script"));
+    vm->gc.gc_defer--;
+    return w;
+}
+
+/* document.createElementNS(ns, tag): the layout engine keys off the local
+ * name, so fold to a plain createElement of it (the part after ':', if the
+ * caller passed a qualified name) - but remember the requested namespace in
+ * hidden @@ns so namespaceURI reports it (React creates every SVG child this
+ * way and reads the namespace back when diffing). */
 static var_t* native_document_createElementNS(vm_t* vm, var_t* env, void* data) {
     js_dom_state* st = state_any(vm, data);
     var_t* args = get_func_args(env);
+    node_t* n0 = var_array_get(args, 0);
+    const char* ns = (n0 != NULL) ? var_get_str(n0->var) : NULL;
     node_t* n1 = var_array_get(args, 1);
     const char* tag = (n1 != NULL) ? var_get_str(n1->var) : NULL;
     js_element_t el = NULL;
@@ -2282,7 +2432,14 @@ static var_t* native_document_createElementNS(vm_t* vm, var_t* env, void* data) 
         mstr_free(low);
     }
     if(el == NULL) return var_new_null(vm);
-    return wrap_element(vm, el);
+    var_t* w = wrap_element(vm, el);
+    if(w != NULL && w->type == V_OBJECT) {
+        vm->gc.gc_defer++;
+        node_t* nn = var_add(w, "@@ns", var_new_str(vm, (ns != NULL) ? ns : ""));
+        if(nn != NULL) { nn->invisable = 1; nn->be_unenumerable = 1; }
+        vm->gc.gc_defer--;
+    }
+    return w;
 }
 
 /* One accessor serving document.documentElement / body / head: `data` carries
@@ -2482,7 +2639,14 @@ static char* token_set(const char* list, const char* tok, bool add) {
             while(*e != 0 && *e != ' ' && *e != '\t' && *e != '\n' && *e != '\r') e++;
             bool same = token_eq(s, (uint32_t)(e - s), tok, (uint32_t)strlen(tok));
             if(same) present = true;
-            if(!same) {
+            /* Keep every existing token on ADD (a duplicate add is a no-op
+             * per DOM spec); only REMOVE drops the matched one. The old
+             * `if(!same)` exclusion ran in both modes, so classList.add of
+             * an ALREADY-PRESENT token rebuilt the list without it - wiping
+             * the whole class attribute when it was the only token (amap's
+             * cm() re-adds the SSR "amap-container" class, lost the 100vh
+             * height rule, and the map view stayed 0-sized). */
+            if(!same || add) {
                 if(out->len > 0) mstr_add(out, ' ');
                 js_mstr_append(out, s, (uint32_t)(e - s));
             }
@@ -2613,6 +2777,27 @@ static const css_prop_t kCssProps[] = {
     {"wordSpacing",        "word-spacing"},
     {"listStyle",          "list-style"},
     {"listStyleType",      "list-style-type"},
+    /* Transform / transition / animation: the layout engine implements all
+     * of these, and pages feature-detect them with `"transform" in el.style`
+     * (Baidu Map derives isModernBrowser from exactly that and routes the
+     * wheel to a zoom path that is dead under WebGL when it is false).
+     * Without an accessor the `in` test fails AND el.style.transform = v
+     * lands on an expando that never reaches the style attribute. */
+    {"transform",                "transform"},
+    {"transition",               "transition"},
+    {"transitionProperty",       "transition-property"},
+    {"transitionDuration",       "transition-duration"},
+    {"transitionTimingFunction", "transition-timing-function"},
+    {"transitionDelay",          "transition-delay"},
+    {"animation",                "animation"},
+    {"animationName",            "animation-name"},
+    {"animationDuration",        "animation-duration"},
+    {"animationTimingFunction",  "animation-timing-function"},
+    {"animationDelay",           "animation-delay"},
+    {"animationIterationCount",  "animation-iteration-count"},
+    {"animationDirection",       "animation-direction"},
+    {"animationFillMode",        "animation-fill-mode"},
+    {"animationPlayState",       "animation-play-state"},
 };
 #define CSS_PROP_COUNT ((int)(sizeof(kCssProps) / sizeof(kCssProps[0])))
 
@@ -3453,6 +3638,55 @@ static var_t* native_el_get_style(vm_t* vm, var_t* env, void* data) {
     return wrap_style(vm, this_handle(env));
 }
 
+/* HTMLIFrameElement.contentWindow: the engine renders no nested documents,
+ * but size-watcher shims (amap's watchSize) park their recovery handler on
+ * `iframe.contentWindow.onresize` after a javascript: iframe's onload. Hand
+ * back ONE stable plain object per iframe wrapper so arbitrary properties
+ * stick; the resize poll (js_dom_poll_iframe_resize) reads onresize off it
+ * when the iframe's layout box changes. Non-frame elements report null, as
+ * in a browser. The back-reference keeps the poll able to find the element
+ * from the window alone; both directions stay rooted through the wrapper's
+ * el_cache anchor. */
+static var_t* native_el_get_contentWindow(vm_t* vm, var_t* env, void* data) {
+    js_dom_state* st = state_any(vm, data);
+    var_t* self = this_from_env(env);
+    js_element_t el = handle_from_this(self);
+    if(st == NULL || el == NULL || self == NULL || st->cb.el_get_tag == NULL)
+        return var_new_null(vm);
+    char* tg = st->cb.el_get_tag(st->ctx, el);
+    bool is_frame = (tg != NULL &&
+                     (strcmp(tg, "iframe") == 0 || strcmp(tg, "frame") == 0));
+    if(tg != NULL) mario_free(tg);
+    if(!is_frame) return var_new_null(vm);
+    var_t* cw = var_find_own_member_var(self, "@@cw");
+    if(cw == NULL) {
+        cw = var_new_obj(vm, var_get_prototype(vm->builtin_vars.var_Object), NULL, NULL);
+        if(cw == NULL) return var_new_null(vm);
+        vm->gc.gc_defer++;
+        node_t* n = var_add(self, "@@cw", cw);
+        if(n != NULL) { n->invisable = 1; n->be_unenumerable = 1; }
+        var_ref(self);
+        node_t* bn = var_add(cw, "@@cw_el", self);
+        if(bn != NULL) { bn->invisable = 1; bn->be_unenumerable = 1; }
+        /* Teardown paths (amap's watchSize cleanup) call
+         * iframe.contentWindow.document.write("") then contentWindow.close();
+         * with no nested document model those are well-shaped no-ops - the
+         * missing 'write' used to throw straight out of map.destroy(). */
+        var_add(cw, "close", var_new_native_func(vm, native_el_noop_null, NULL));
+        var_t* cwd = var_new_obj(vm, var_get_prototype(vm->builtin_vars.var_Object), NULL, NULL);
+        if(cwd != NULL) {
+            var_add(cwd, "write", var_new_native_func(vm, native_el_noop_null, NULL));
+            var_add(cwd, "writeln", var_new_native_func(vm, native_el_noop_null, NULL));
+            var_add(cwd, "open", var_new_native_func(vm, native_el_noop_null, NULL));
+            var_add(cwd, "close", var_new_native_func(vm, native_el_noop_null, NULL));
+            var_add(cw, "document", cwd);
+        }
+        vm->gc.gc_defer--;
+    }
+    var_ref(cw);
+    return cw;
+}
+
 /* ------------------------------------------------------------------ */
 /* Element: tree walking                                              */
 /* ------------------------------------------------------------------ */
@@ -3513,10 +3747,39 @@ static var_t* native_el_get_ownerDocument(vm_t* vm, var_t* env, void* data) {
 }
 
 /* Node.namespaceURI: HTML elements live in the XHTML namespace; React reads it
- * to tell SVG/MathML hosts apart. undefined made those checks misfire. */
+ * to tell SVG/MathML hosts apart. react-inlinesvg feature-detects with
+ * div.innerHTML="<svg />" + firstChild.namespaceURI === SVG ns and throws
+ * "Browser does not support SVG" otherwise (amap: the throw hit the React
+ * error boundary and unmounted the whole map tree). Parsed svg/math subtrees
+ * therefore derive their namespace from the nearest foreign ancestor; nodes
+ * made by createElementNS carry the requested namespace in hidden @@ns. */
 static var_t* native_el_get_namespaceURI(vm_t* vm, var_t* env, void* data) {
-    (void)env; (void)data;
-    return var_new_str(vm, "http://www.w3.org/1999/xhtml");
+    var_t* self = this_from_env(env);
+    if(self != NULL) {
+        var_t* ns = var_find_own_member_var(self, "@@ns");
+        if(ns != NULL && ns->type == V_STRING) { var_ref(ns); return ns; }
+    }
+    js_dom_state* st = state_any(vm, data);
+    js_element_t el = this_handle(env);
+    const char* uri = "http://www.w3.org/1999/xhtml";
+    if(st != NULL && el != NULL && st->cb.el_get_tag != NULL) {
+        js_element_t cur = el;
+        for(int depth = 0; cur != NULL && depth < 512; ++depth) {
+            char* tg = st->cb.el_get_tag(st->ctx, cur);
+            if(tg == NULL) break;
+            int is_svg  = (strcmp(tg, "svg") == 0);
+            int is_math = (strcmp(tg, "math") == 0);
+            int is_fo   = (strcmp(tg, "foreignobject") == 0);
+            mario_free(tg);
+            if(is_svg)  { uri = "http://www.w3.org/2000/svg"; break; }
+            if(is_math) { uri = "http://www.w3.org/1998/Math/MathML"; break; }
+            /* foreignObject is an HTML island: its descendants stay XHTML. */
+            if(is_fo && depth > 0) break;
+            if(st->cb.el_parent == NULL) break;
+            cur = st->cb.el_parent(st->ctx, cur);
+        }
+    }
+    return var_new_str(vm, uri);
 }
 
 /* Edge of a child list: `first` picks index 0, else the last one. */
@@ -3880,6 +4143,56 @@ static var_t* native_el_contains(vm_t* vm, var_t* env, void* data) {
         p = st->cb.el_parent(st->ctx, p);
     }
     return var_new_bool(vm, false);
+}
+
+/* Node.compareDocumentPosition: qiankun's sandbox wraps this on
+ * Node.prototype and parks the ORIGINAL function in a WeakMap; a missing
+ * original (undefined) makes WeakMap.set throw "Invalid value used as weak
+ * map key" and aborts the micro-frontend boot. DOM bitmask: 1 disconnected,
+ * 2 preceding, 4 following, 8 contains, 16 contained-by, 32 impl-specific. */
+static var_t* native_el_compareDocumentPosition(vm_t* vm, var_t* env, void* data) {
+    js_dom_state* st = state_any(vm, data);
+    js_element_t el = this_handle(env);
+    js_element_t other = element_arg(vm, js_arg(env, 0));
+    const int DISC = 1 | 32 | 4;
+    if(st == NULL || el == NULL || other == NULL || st->cb.el_parent == NULL)
+        return var_new_int(vm, DISC);
+    if(el == other) return var_new_int(vm, 0);
+    js_element_t p = st->cb.el_parent(st->ctx, el);
+    for(int g = 0; p != NULL && g < 4096; ++g) {
+        if(p == other) return var_new_int(vm, 8 | 2);   /* other contains el */
+        p = st->cb.el_parent(st->ctx, p);
+    }
+    p = st->cb.el_parent(st->ctx, other);
+    for(int g = 0; p != NULL && g < 4096; ++g) {
+        if(p == el) return var_new_int(vm, 16 | 4);     /* el contains other */
+        p = st->cb.el_parent(st->ctx, p);
+    }
+    /* Same-tree cousins: the first shared ancestor decides document order via
+     * the two branches' child indices under it. */
+    if(st->cb.el_child != NULL && st->cb.el_child_count != NULL) {
+        js_element_t b = other, prevB = other;
+        for(int g = 0; b != NULL && g < 4096; ++g) {
+            js_element_t a = el, prevA = el;
+            for(int h = 0; a != NULL && h < 4096; ++h) {
+                if(a == b) {
+                    int ia = -1, ib = -1;
+                    int n = st->cb.el_child_count(st->ctx, b);
+                    for(int i = 0; i < n && (ia < 0 || ib < 0); ++i) {
+                        js_element_t c = st->cb.el_child(st->ctx, b, i);
+                        if(c == prevA) ia = i;
+                        if(c == prevB) ib = i;
+                    }
+                    if(ia >= 0 && ib >= 0)
+                        return var_new_int(vm, (ib < ia) ? 2 : 4);
+                    return var_new_int(vm, 4);
+                }
+                prevA = a; a = st->cb.el_parent(st->ctx, a);
+            }
+            prevB = b; b = st->cb.el_parent(st->ctx, b);
+        }
+    }
+    return var_new_int(vm, DISC);
 }
 
 /* HTMLMediaElement stubs. rokid's IntersectionObserver-driven video autoplay
@@ -4247,6 +4560,8 @@ static var_t* native_el_getBoundingClientRect(vm_t* vm, var_t* env, void* data) 
     js_element_t el = this_handle(env);
     int x = 0, y = 0, w = 0, h = 0;
     el_viewport_rect(st, el, &x, &y, &w, &h);
+    if(getenv("EWEB_DOMDBG") != NULL)
+        fprintf(stderr, "[domdbg] gBCR el=%d x=%d y=%d w=%d h=%d\n", (int)(intptr_t)el, x, y, w, h);
     /* A plain object (not a class instance): DOMRect fields are read-only
      * numbers and pages only ever read them. */
     var_t* r = var_new_obj_no_proto(vm, NULL, NULL);
@@ -4290,6 +4605,18 @@ static var_t* geom_get(vm_t* vm, var_t* env, void* data) {
     js_element_t el = this_handle(env);
     int x = 0, y = 0, w = 0, h = 0;
     el_rect(st, el, &x, &y, &w, &h);
+    if(getenv("EWEB_DOMDBG") != NULL && (which == 0 || which == 1 || which == 4 || which == 5)) {
+        fprintf(stderr, "[domdbg] geom which=%d el=%d w=%d h=%d", which, (int)(intptr_t)el, w, h);
+        if(h == 0 && st != NULL && st->cb.el_get_tag != NULL) {
+            char* tag = st->cb.el_get_tag(st->ctx, el);
+            char* cls = st->cb.el_get_attr ? st->cb.el_get_attr(st->ctx, el, "class") : NULL;
+            char* id  = st->cb.el_get_attr ? st->cb.el_get_attr(st->ctx, el, "id") : NULL;
+            char* sty = st->cb.el_get_attr ? st->cb.el_get_attr(st->ctx, el, "style") : NULL;
+            fprintf(stderr, " tag=%s class=%s id=%s style=%s", tag?tag:"-", cls?cls:"-", id?id:"-", sty?sty:"-");
+            free(tag); free(cls); free(id); free(sty);
+        }
+        fprintf(stderr, "\n");
+    }
     switch(which) {
         case 0:  return var_new_int(vm, w);
         case 1:  return var_new_int(vm, h);
@@ -6375,6 +6702,14 @@ bool js_register_dom_natives(vm_t* vm, void* ctx, const js_dom_callbacks_t* cb) 
     vm_reg_native(vm, range_cls, "detach()", native_range_noop, bridge);
     vm_reg_native(vm, doc_cls, "createRange()", native_document_createRange, bridge);
     vm_reg_native(vm, doc_cls, "createDocumentFragment()", native_document_createDocumentFragment, bridge);
+    /* DOMParser: real parseFromString (see native_domparser_parseFromString).
+     * Registered here so the kWebIdl placeholder loop in js_web.c skips it. */
+    {
+        var_t* dp_cls = vm_new_class(vm, "DOMParser");
+        if(dp_cls != NULL)
+            vm_reg_native(vm, dp_cls, "parseFromString(src, type)",
+                          native_domparser_parseFromString, bridge);
+    }
     vm_reg_native(vm, doc_cls, "createElementNS(ns,tag)", native_document_createElementNS, bridge);
     vm_reg_native(vm, doc_cls, "elementFromPoint(x,y)", native_document_elementFromPoint, bridge);
     /* title / body as accessor properties so `document.title` and
@@ -6438,7 +6773,7 @@ bool js_register_dom_natives(vm_t* vm, void* ctx, const js_dom_callbacks_t* cb) 
      * Element wrappers keep their own "Element" class. */
     var_t* htmlel_cls = vm_new_class(vm, "HTMLElement");
     var_t* node_cls   = vm_new_class(vm, "Node");
-    vm_new_class(vm, "EventTarget");
+    var_t* et_cls     = vm_new_class(vm, "EventTarget");
     /* Real DOM hierarchy: HTMLElement.prototype inherits Element.prototype (which
      * inherits Node/EventTarget), so a `class X extends HTMLElement` custom element
      * resolves the native Element methods (getAttribute, appendChild, ...) up its
@@ -6448,6 +6783,14 @@ bool js_register_dom_natives(vm_t* vm, void* ctx, const js_dom_callbacks_t* cb) 
      * Link HTMLElement.prototype -> Element.prototype so both instance methods and
      * the class's own members stay reachable after an upgrade. */
     var_set_prototype(var_get_prototype(htmlel_cls), el_proto);
+    /* Element.prototype -> Node.prototype -> EventTarget.prototype: the full
+     * DOM inheritance chain, so `el instanceof Node` (react-inlinesvg's parse
+     * guard) and `el instanceof EventTarget` hold like in a browser. */
+    if(node_cls != NULL) {
+        var_set_prototype(el_proto, var_get_prototype(node_cls));
+        if(et_cls != NULL)
+            var_set_prototype(var_get_prototype(node_cls), var_get_prototype(et_cls));
+    }
     /* Upgrade-aware constructor: see native_htmlel_ctor / s_ce_pending_el. */
     {
         var_t* hctor = var_new_native_func(vm, native_htmlel_ctor, NULL);
@@ -6498,7 +6841,17 @@ bool js_register_dom_natives(vm_t* vm, void* ctx, const js_dom_callbacks_t* cb) 
      * subclass (SVG markup, fragments, observers). vm_new_class reuses an
      * existing live binding, so these are no-ops if a real impl is registered
      * elsewhere (e.g. Event/CustomEvent in js_event.c). */
-    vm_new_class(vm, "SVGElement");
+    /* SVG interface chain: SVGSVGElement.prototype -> SVGElement.prototype ->
+     * Element.prototype. wrap_element reparents <svg> wrappers onto it so
+     * `node instanceof SVGSVGElement` (react-inlinesvg's conversion gate)
+     * passes; vm_new_class reuses an existing live binding, so a placeholder
+     * registered elsewhere is upgraded in place. */
+    var_t* svgel_cls = vm_new_class(vm, "SVGElement");
+    if(svgel_cls != NULL)
+        var_set_prototype(var_get_prototype(svgel_cls), el_proto);
+    var_t* svgsvg_cls = vm_new_class(vm, "SVGSVGElement");
+    if(svgsvg_cls != NULL && svgel_cls != NULL)
+        var_set_prototype(var_get_prototype(svgsvg_cls), var_get_prototype(svgel_cls));
     var_t* frag_cls   = vm_new_class(vm, "DocumentFragment");
     /* Observers ship a working method surface (see native_observer_*): an
      * empty class makes observe() throw and kills the calling boot chain. */
@@ -6630,6 +6983,10 @@ bool js_register_dom_natives(vm_t* vm, void* ctx, const js_dom_callbacks_t* cb) 
      * reflected attribute), so it is registered here rather than in kAttrProps. */
     reg_accessor(vm, el_cls, "content", native_el_get_content, native_el_set_content, bridge);
 
+    /* iframe/frame contentWindow (null on every other tag): the size-watcher
+     * recovery path parks onresize on it - see native_el_get_contentWindow. */
+    reg_accessor(vm, el_cls, "contentWindow", native_el_get_contentWindow, NULL, bridge);
+
     /* Shadow DOM surface (degenerate light-DOM root): catalyst patches and calls
      * attachShadow/attachInternals unconditionally, so they must exist and return
      * a usable root/internals or connectedCallback throws (see the natives). */
@@ -6669,6 +7026,7 @@ bool js_register_dom_natives(vm_t* vm, void* ctx, const js_dom_callbacks_t* cb) 
     vm_reg_native(vm, el_cls, "after(node)", native_el_after, bridge);
     vm_reg_native(vm, el_cls, "replaceChildren(node)", native_el_replaceChildren, bridge);
     vm_reg_native(vm, el_cls, "contains(node)", native_el_contains, bridge);
+    vm_reg_native(vm, el_cls, "compareDocumentPosition(other)", native_el_compareDocumentPosition, bridge);
     vm_reg_native(vm, el_cls, "isEqualNode(node)", native_el_isEqualNode, bridge);
 
     /* HTMLMediaElement surface (<video>/<audio>): no media pipeline exists,
@@ -6731,6 +7089,7 @@ bool js_register_dom_natives(vm_t* vm, void* ctx, const js_dom_callbacks_t* cb) 
             vm_reg_native(vm, nc, "after(node)", native_el_after, bridge);
             vm_reg_native(vm, nc, "replaceChildren(node)", native_el_replaceChildren, bridge);
             vm_reg_native(vm, nc, "contains(node)", native_el_contains, bridge);
+            vm_reg_native(vm, nc, "compareDocumentPosition(other)", native_el_compareDocumentPosition, bridge);
             vm_reg_native(vm, nc, "isEqualNode(node)", native_el_isEqualNode, bridge);
             /* Media stubs on the HTMLElement mirror too: a <video> obtained via
              * createElement may be wrapped against htmlel_cls rather than
@@ -6858,6 +7217,11 @@ bool js_register_dom_natives(vm_t* vm, void* ctx, const js_dom_callbacks_t* cb) 
         node_t* wtn = var_add(window, SYMKEY_TOSTRINGTAG, var_new_str(vm, "Window"));
         if(wtn != NULL) { wtn->invisable = 1; wtn->be_unenumerable = 1; }
     }
+    /* Legacy window.setCursor: amap's SDK routes default-cursor changes through
+     * the global window (setDefaultCursor -> this.setCursor with this=window);
+     * a no-op keeps the call from throwing. The cursor itself is applied via
+     * element.style.cursor on the map container, which the engine honours. */
+    var_add(window, "setCursor", var_new_native_func(vm, native_el_noop_null, NULL));
     /* Global `Window` interface object. A browser exposes a callable `Window`
      * on the global scope: `typeof Window === "function"`, `Window.name ===
      * "Window"`, `Window.prototype` is the interface prototype, and

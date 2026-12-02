@@ -13,7 +13,7 @@
  *     bitmap_from_element) stay static members so they can reach the canvas
  *     registry and the active EWebContainer.
  *   - The canvas registry itself: getOrCreateCanvas / freeCanvases /
- *     compositeCanvases / registerCanvasNatives.
+ *     drawCanvas / registerCanvasNatives.
  *
  * Threading: every callback runs synchronously on the engine thread inside a
  * VM run; the engine exclusively owns the VM and the documents, so no locking
@@ -93,6 +93,12 @@ static uint32_t* jsCanvasBitmapData(void* ctx, void* bitmap, int* w, int* h)
     if(self == nullptr || bitmap == nullptr) return nullptr;
     const eweb_gfx_t& gfx = self->m_port.gfx;
     if(gfx.surface_pixels == nullptr) return nullptr;   /* bridge falls back to get/set_pixel */
+    if(self->isJsCanvas(bitmap)) {
+        /* Direct exposure of a live canvas: pending WebGL draws land first. */
+        EWebCanvas* cv = (EWebCanvas*)bitmap;
+        cv->ensureSync();
+        return gfx.surface_pixels(gfx.ud, cv->bitmap(), w, h);
+    }
     return gfx.surface_pixels(gfx.ud, (eweb_surface_t*)bitmap, w, h);
 }
 
@@ -231,9 +237,45 @@ static void jsCanvasBlit(void* ctx, void* canvas, void* src,
                          int dx, int dy, int dw, int dh,
                          uint8_t alpha, int smooth)
 {
-    (void)ctx; (void)smooth;
+    (void)smooth;
+    EWebEngine* self = (EWebEngine*)ctx;
     EWebCanvas* cv = (EWebCanvas*)canvas;
-    if(cv) cv->blit((eweb_surface_t*)src, sx, sy, sw, sh, dx, dy, dw, dh, alpha);
+    if(cv == nullptr) return;
+    cv->ensureSync();   /* destination may carry pending WebGL draws */
+    eweb_surface_t* sb = (eweb_surface_t*)src;
+    if(self != nullptr && self->isJsCanvas(src)) {
+        /* drawImage(otherCanvas): the source handle is an EWebCanvas*, not a
+         * raw surface — sync its pending WebGL draws and blit its backing. */
+        EWebCanvas* scv = (EWebCanvas*)src;
+        scv->ensureSync();
+        sb = scv->bitmap();
+    }
+    cv->blit(sb, sx, sy, sw, sh, dx, dy, dw, dh, alpha);
+}
+
+/* ---- Deferred WebGL sync + bulk pixel push ---- */
+
+static void jsCanvasSetSync(void* ctx, void* canvas, void (*sync)(void* ud), void* ud)
+{
+    EWebEngine* self = (EWebEngine*)ctx;
+    if(getenv("EWEB_GLDBG") != nullptr)
+        fprintf(stderr, "[glsetsync] cv=%p fn=%p\n", canvas, (void*)(uintptr_t)sync);
+    if(self != nullptr && self->isJsCanvas(canvas))
+        ((EWebCanvas*)canvas)->setSync(sync, ud);
+}
+
+static void jsCanvasSetPixels(void* ctx, void* canvas, int x, int y, int w, const uint32_t* argb)
+{
+    if(canvas == nullptr || argb == nullptr || w <= 0) return;
+    EWebEngine* self = (EWebEngine*)ctx;
+    if(self != nullptr && self->isJsCanvas(canvas)) {
+        ((EWebCanvas*)canvas)->setPixels(x, y, w, argb);
+        return;
+    }
+    /* Raw ImageData-style surface: per-pixel through the port. */
+    if(self != nullptr && self->m_port.gfx.set_pixel != nullptr)
+        for(int i = 0; i < w; ++i)
+            self->m_port.gfx.set_pixel(self->m_port.gfx.ud, (eweb_surface_t*)canvas, x + i, y, argb[i]);
 }
 
 /* ---- Text ---- */
@@ -319,8 +361,12 @@ void* EWebEngine::jsCanvasBitmapFromElement(void* ctx, void* el)
 EWebCanvas* EWebEngine::getOrCreateCanvas(const std::string& id, int w, int h)
 {
     for(size_t i = 0; i < m_jsCanvases.size(); ++i) {
-        if(m_jsCanvases[i] != nullptr && m_jsCanvases[i]->id() == id)
+        if(m_jsCanvases[i] != nullptr && m_jsCanvases[i]->id() == id) {
+            /* Same id, new dims: the canvas.width/height setters re-enter
+             * canvas_create to resize the live backing store. */
+            m_jsCanvases[i]->resize(w, h);
             return m_jsCanvases[i];
+        }
     }
     EWebCanvas* cv = new EWebCanvas(&m_port, id, w, h);   /* ctor clamps to the 300x150 default */
     if(!cv->valid()) { delete cv; return nullptr; }
@@ -336,6 +382,13 @@ bool EWebEngine::isJsCanvas(void* h) const
     return false;
 }
 
+bool EWebEngine::jsWebGlActive() const
+{
+    for(size_t i = 0; i < m_jsCanvases.size(); ++i)
+        if(m_jsCanvases[i] != nullptr && m_jsCanvases[i]->hasWebGl()) return true;
+    return false;
+}
+
 void EWebEngine::freeCanvases()
 {
     for(size_t i = 0; i < m_jsCanvases.size(); ++i)
@@ -343,26 +396,76 @@ void EWebEngine::freeCanvases()
     m_jsCanvases.clear();
 }
 
-/* Blit every live <canvas> backing store over the laid-out page at the
- * element's placement. Synthetic ids (leading '@', used for offscreen
- * ImageData/pattern canvases) have no element and are skipped. */
-void EWebEngine::compositeCanvases(eweb_surface_t* g, int ox, int oy)
+/* Paint one live <canvas> backing store into the element's box during the
+ * document's own draw pass (html_tag::draw -> container draw_canvas), so
+ * positioned UI overlays paint on top of the map bitmap. The backing is
+ * keyed by id, or by the synthetic "@cv<element>" key getContext uses for
+ * id-less canvases (amap's map canvas has no id). The blit is src-over:
+ * untouched transparent backing pixels let the page background show. */
+void EWebEngine::drawCanvas(litehtml::uint_ptr hdc, const litehtml::element* el,
+                            const litehtml::position& pos, const litehtml::position* clip)
 {
-    if(g == nullptr || m_jsCanvases.empty() || m_doc == nullptr) return;
-    if(m_port.gfx.blit == nullptr) return;
-    litehtml::element::ptr root = m_doc->root();
-    if(root == nullptr) return;
-    for(size_t i = 0; i < m_jsCanvases.size(); ++i) {
-        EWebCanvas* cv = m_jsCanvases[i];
-        if(cv == nullptr || cv->bitmap() == nullptr) continue;
-        const std::string& cid = cv->id();
-        if(cid.empty() || cid[0] == '@') continue;   /* synthetic key: no element */
-        std::string sel = std::string("#") + cid;
-        litehtml::element::ptr el = root->select_one(sel.c_str());
-        if(el == nullptr) continue;
-        litehtml::position p = el->get_placement();
-        m_port.gfx.blit(m_port.gfx.ud, cv->bitmap(), 0, 0, cv->width(), cv->height(),
-                        g, ox + p.x, oy + p.y, cv->width(), cv->height());
+    eweb_surface_t* g = (eweb_surface_t*)hdc;
+    if(g == nullptr || el == nullptr || m_jsCanvases.empty()) return;
+    if(m_port.gfx.blit_fit_alpha == nullptr) return;
+    if(pos.width <= 0 || pos.height <= 0) return;
+    litehtml::element* e = const_cast<litehtml::element*>(el);
+    const char* aid = e->get_attr("id", nullptr);
+    char idbuf[48];
+    std::string key;
+    if(aid != nullptr && aid[0] != 0) {
+        key = aid;
+    } else {
+        snprintf(idbuf, sizeof(idbuf), "@cv%p", (void*)e);
+        key = idbuf;
+    }
+    EWebCanvas* cv = nullptr;
+    for(size_t j = 0; j < m_jsCanvases.size(); ++j) {
+        if(m_jsCanvases[j] != nullptr && m_jsCanvases[j]->id() == key) {
+            cv = m_jsCanvases[j];
+            break;
+        }
+    }
+    if(cv == nullptr || cv->bitmap() == nullptr) return;
+    cv->ensureSync();   /* land pending WebGL draws before compositing */
+    int sw = cv->width(), sh = cv->height();
+    if(sw <= 0 || sh <= 0) return;
+    /* Confine the blit to the incoming draw clip (strip / ancestor overflow);
+     * the source sub-rect matches the intersected dest proportionally. */
+    int dx = pos.x, dy = pos.y, dw = pos.width, dh = pos.height;
+    if(clip != nullptr) {
+        int cx = clip->x, cy = clip->y;
+        int cr = clip->x + clip->width, cb = clip->y + clip->height;
+        if(dx < cx) { dw -= cx - dx; dx = cx; }
+        if(dy < cy) { dh -= cy - dy; dy = cy; }
+        if(dx + dw > cr) dw = cr - dx;
+        if(dy + dh > cb) dh = cb - dy;
+    }
+    if(dw <= 0 || dh <= 0) return;
+    int sx = (int)((int64_t)(dx - pos.x) * sw / pos.width);
+    int sy = (int)((int64_t)(dy - pos.y) * sh / pos.height);
+    int cw = (int)((int64_t)dw * sw / pos.width);
+    int ch = (int)((int64_t)dh * sh / pos.height);
+    if(sx >= sw || sy >= sh) return;
+    if(sx + cw > sw) cw = sw - sx;
+    if(sy + ch > sh) ch = sh - sy;
+    if(cw <= 0 || ch <= 0) return;
+    if(getenv("EWEB_CVDBG") != nullptr)
+        fprintf(stderr, "[cvdbg] key=%s cv=%p %dx%d place=%d,%d %dx%d\n",
+                key.c_str(), (void*)cv, sw, sh, pos.x, pos.y, pos.width, pos.height);
+    m_port.gfx.blit_fit_alpha(m_port.gfx.ud, cv->bitmap(), sx, sy, cw, ch,
+                              g, dx, dy, dw, dh, 255);
+    if(getenv("EWEB_CVDBG") != nullptr && m_port.gfx.get_pixel != nullptr) {
+        uint32_t sc = cv->getPixel(sw / 2, sh / 2);
+        uint32_t dc = m_port.gfx.get_pixel(m_port.gfx.ud, g, dx + dw / 2, dy + dh / 2);
+        fprintf(stderr, "[cvdbg] src=%08x dst=%08x clip=%p\n", sc, dc, (const void*)clip);
+        if(clip != nullptr)
+            fprintf(stderr, "[cvdbg] cliprect=%d,%d %dx%d dst=%d,%d %dx%d\n",
+                    clip->x, clip->y, clip->width, clip->height, dx, dy, dw, dh);
+        m_port.gfx.blit_fit_alpha(m_port.gfx.ud, cv->bitmap(), sw / 2, sh / 2, 1, 1,
+                                  g, dx + dw / 2, dy + dh / 2, 1, 1, 255);
+        uint32_t dc2 = m_port.gfx.get_pixel(m_port.gfx.ud, g, dx + dw / 2, dy + dh / 2);
+        fprintf(stderr, "[cvdbg] dot1x1 dst=%08x\n", dc2);
     }
 }
 
@@ -385,6 +488,7 @@ void EWebEngine::registerCanvasNatives(struct st_vm* vm)
     cb.canvas_create         = jsCanvasCreate;
     cb.canvas_dims           = jsCanvasCanvasDims;
     cb.el_get_attr           = jsElGetAttr;
+    cb.el_set_attr           = jsElSetAttr;
     cb.bitmap_from_element   = jsCanvasBitmapFromElement;
     /* Anonymous offscreen bitmaps (raw eweb_surface_t*) */
     cb.bitmap_create         = jsCanvasBitmapCreate;
@@ -412,6 +516,9 @@ void EWebEngine::registerCanvasNatives(struct st_vm* vm)
     /* Pixel access */
     cb.set_pixel             = jsCanvasSetPixel;
     cb.get_pixel             = jsCanvasGetPixel;
+    /* Deferred WebGL sync + bulk row push */
+    cb.canvas_set_sync       = jsCanvasSetSync;
+    cb.set_pixels            = jsCanvasSetPixels;
     /* Blit */
     cb.blit                  = jsCanvasBlit;
     /* Text */

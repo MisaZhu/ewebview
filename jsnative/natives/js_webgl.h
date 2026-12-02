@@ -70,6 +70,17 @@ var_t* js_webgl_create_context(vm_t* vm, int w, int h,
                                var_t* canvas_el,
                                const struct js_canvas_callbacks* cb);
 
+/* Resize every live context flushing into `canvas` (the canvas.width/height
+ * setters call this after the embedder backing store was resized): realloc
+ * the framebuffer/depth store cleared, reset the viewport to the new dims.
+ * No-op when no live context matches the handle. */
+void js_webgl_resize_canvas(void* canvas, int w, int h);
+
+/* Monotonic count of draw/upload/clear calls across all live contexts; the
+ * embedder's run-budget spin detector reads it to distinguish real GL frame
+ * work from a pure-JS busy-wait (see js_webgl.c). */
+unsigned long js_webgl_work_seq(void);
+
 #ifdef __cplusplus
 }
 #endif

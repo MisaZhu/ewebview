@@ -69,6 +69,7 @@ extern "C" void bc_dump_window(bytecode_t* bc, PC center, PC radius);
  * registrar (passed to vm_init so console/Object/Array/... exist). */
 extern "C" bool js_compile(bytecode_t* bc, const char* input);
 extern "C" void reg_all_natives(vm_t* vm);
+extern "C" unsigned long js_webgl_work_seq(void);
 /* Promise debug ledger (native_Promise.h is not on the ewebview include path). */
 extern "C" void mario_promise_ledger_dump(vm_t* vm);
 
@@ -496,7 +497,9 @@ static void js_apply_inner_html(litehtml::element* e, const std::string& html,
     }
     if(doc == nullptr || html.empty()) return;
     litehtml::elements_vector nodes;
-    doc->create_fragment(html.c_str(), nodes);
+    /* Fragment context = the target element (HTML innerHTML algorithm): a
+     * script/style body must lex as rawtext, not body markup. */
+    doc->create_fragment(html.c_str(), nodes, e->get_tagName());
     EWEB_LOG("[ewebview] inner_html: created %d fragment nodes for '%.40s'\n",
              (int)nodes.size(), html.c_str());
     for(size_t i = 0; i < nodes.size(); ++i) {
@@ -1169,6 +1172,46 @@ static std::string jsScriptModPatch(const std::string& url, const std::string& i
         patch("function Oi(a,b){Kd=-1;",
               "function Oi(a,b){window.__awscDbg&&window.__awscDbg('[TBSTATE] concurrent-start rootTag='+a.tag+' sync='+b+' context='+p);Kd=-1;",
               "concurrent-start");
+    }
+    /* EWEB_ANA: apple chunk 532 module 63250 `n` (export z) folds an
+     * [{name,value},...] analytics-attribute array into an object. The fatal
+     * CDC error is its for-of destructure hitting an UNDEFINED element. Log
+     * the array's shape (isArray/length/undefined-element count/JSON head)
+     * BEFORE the loop so a data-side hole is told apart from a mario
+     * iteration bug. Behavior-preserving (log only). */
+    if(getenv("EWEB_ANA") != nullptr) {
+        const char* kAna =
+            "function n(e){let t={};if(void 0===e)return t;"
+            "for(let{name:r,value:n}of e)t[r]=n;return t}";
+        size_t ana = out.find(kAna);
+        if(ana != std::string::npos) {
+            static const char* kAnaIns =
+                "function n(e){let t={};if(void 0===e)return t;"
+                "try{let u=0;for(let i=0;i<e.length;i++)if(void 0===e[i])u++;"
+                "console.error('[ANA] arr='+Array.isArray(e)+' len='+e.length"
+                "+' undef='+u+' json='+JSON.stringify(e).slice(0,240));}catch(z){}"
+                "for(let{name:r,value:n}of e)t[r]=n;return t}";
+            out.replace(ana, strlen(kAna), kAnaIns);
+            fprintf(stderr, "[modpatch] ANA 63250 instrumented in %s\n", url.c_str());
+        }
+    }
+    /* EWEB_CDC: Next.js main's root error boundary (class q) receives the
+     * FATAL render error that unmounted the tree and triggered the /_error
+     * fallback. Log message + stack + componentStack head so the real root
+     * cause is named instead of the secondary /_error route-load timeout. */
+    if(getenv("EWEB_CDC") != nullptr) {
+        const char* kCDC = "componentDidCatch(e,t){this.props.fn(e,t)}";
+        size_t cdc = out.find(kCDC);
+        if(cdc != std::string::npos) {
+            static const char* kCDCIns =
+                "componentDidCatch(e,t){try{console.error('[CDC] msg='+(e&&e.message?e.message:String(e))"
+                "+' code='+(e&&e.__NEXT_ERROR_CODE?e.__NEXT_ERROR_CODE:'-')"
+                "+' st='+(e&&e.stack?String(e.stack).slice(0,600):'-')"
+                "+' cs='+(t&&t.componentStack?String(t.componentStack).slice(0,400):'-'));}catch(z){}"
+                "this.props.fn(e,t)}";
+            out.replace(cdc, strlen(kCDC), kCDCIns);
+            fprintf(stderr, "[modpatch] CDC componentDidCatch instrumented in %s\n", url.c_str());
+        }
     }
     /* EWEB_RERRDBG: instrument React's production error decoder so the
      * minified #418/#423 throws carry their arguments AND a JS stack: the
@@ -1925,6 +1968,138 @@ static std::string jsScriptModPatch(const std::string& url, const std::string& i
         }
         fprintf(stderr, "[modpatch] SAPPLIED needle#%zu x%d to %s\n", pi, nrep, url.c_str());
     }
+    /* Classic-script React bundles (amap's Next.js SSR ships react-dom and the
+     * scheduler as classic chunks, not ES modules, so kPatches never sees
+     * them). CROOT: commitRoot entry is the function whose body STARTS with
+     * `if(0!=(6&F))throw Error(E(327));`; log the first-commit marker the
+     * async-fetch settlement gate watches (js_platform_out), so the gate
+     * opens at amap's real hydration commit instead of the 60 s deadline
+     * that kept the weather/regeo/POI-label chain parked. Rename-proof:
+     * matches shape, not minified identifiers. NO NOYIELD here: unlike
+     * github/pinterest, amap's scheduler DOES reschedule yielded work under
+     * mario (hydration completes across turns), while forcing shouldYield
+     * false turns the whole SSR hydration into one multi-second synchronous
+     * run that the spincut watchdog aborts mid-commit, wedging the app. */
+    {
+        int nC = 0;
+        size_t p = out.find("(327));");
+        while(p != std::string::npos) {
+            size_t next = out.find("(327));", p + 1);
+            size_t ifp = out.rfind("if(0!=(6&", p);
+            if(ifp != std::string::npos && p - ifp <= 40) {
+                size_t fn = out.rfind("function ", ifp);
+                if(fn != std::string::npos && ifp - fn <= 60) {
+                    size_t br = out.find('{', fn);
+                    if(br != std::string::npos && br + 1 == ifp) {
+                        static const char* ins = "try{console.log('[MODP] CROOT')}catch(_){};";
+                        out.insert(ifp, ins);
+                        nC++;
+                        next = out.find("(327));", ifp + strlen(ins));
+                    }
+                }
+            }
+            p = next;
+        }
+        if(nC)
+            fprintf(stderr, "[modpatch] CLASSIC CROOT=%d url=%s\n", nC, url.c_str());
+    }
+    /* TEMP EWEB_TILEDBG: amap flydata decode forensics. The decode tasks'
+     * ["catch"](function(t){return{data:null,err:t}}) swallows the real throw
+     * into an err that the Actor serializer strips to {} on the main thread;
+     * log message+stack at the catch site (worker bundle is stringified from
+     * THIS script's function sources, so the patch rides into the worker). */
+    if(getenv("EWEB_TILEDBG") != nullptr &&
+       url.find("webapi.amap.com/maps") != std::string::npos) {
+        struct TileProbe { const char* find; const char* repl; };
+        static const TileProbe kTileProbes[] = {
+            {"[\"catch\"](function(t){return{data:null,err:t}})",
+             "[\"catch\"](function(t){try{console.log('[TILEDBG] decode err msg='+"
+             "(t&&t.message)+' stack='+(t&&t.stack))}catch(_){};return{data:null,err:t}})"},
+            {"t.then(function(t){o.emit(\"task:\"+n,{data:t})})",
+             "t.then(function(t){try{console.log('[TILEDBG] taskres id='+n+' type='+i.type+' v='+"
+             "(t===undefined?'UNDEF':t===null?'NULL':(t.err?'ERR':(t.data===undefined?'NODATA':'OK'))))}catch(_){};"
+             "o.emit(\"task:\"+n,{data:t})})"},
+            {"var t=i.play(Infinity);t instanceof Promise?",
+             "var t=i.play(Infinity);try{console.log('[TILEDBG] play type='+i.type+' isP='+(t instanceof Promise))}catch(_){};"
+             "t instanceof Promise?"},
+            {"var t=e.T6t(i,a,o,s,u,f,c,l);return e.status=exports.b6t.finish,{data:t,err:undefined}",
+             "var t=e.T6t(i,a,o,s,u,f,c,l);try{console.log('[TILEDBG] T6t done typeof='+typeof t)}catch(_){};"
+             "return e.status=exports.b6t.finish,{data:t,err:undefined}"},
+            {"toDecodeTileBuildingQueue.push({data:i",
+             "console.log('[TILEDBG] bqueue push'),toDecodeTileBuildingQueue.push({data:i"},
+            {"cb:function(t,e){t?n({err:t}):r({data:e})}}),e.status=exports.b6t.finish,{data:[],err:\"Style not ready, task queued\"}",
+             "cb:function(t,e){try{console.log('[TILEDBG] bcb err='+(t&&t.message||t)+' data='+typeof e)}catch(_){};"
+             "t?n({err:t}):r({data:e})}}),e.status=exports.b6t.finish,{data:[],err:\"Style not ready, task queued\"}"},
+            {"this.Ww.emit(\"styleReady\")",
+             "(function(){try{console.log('[TILEDBG] styleReady vn='+!!this.vn)}catch(_){}}.call(this),"
+             "this.Ww.emit(\"styleReady\"))"},
+            {"prototype.updateMapStyle=function(i,t,e){",
+             "prototype.updateMapStyle=function(i,t,e){try{console.log('[TILEDBG] updateMapStyle vt='+"
+             "(typeof t.value))}catch(_){};"},
+            {"o.DN.once(\"task:\"+i,function(t){o._6t=null,t.data.err?",
+             "o.DN.once(\"task:\"+i,function(t){try{if(!t||t.data===undefined)console.log('[TILEDBG] listres UNDEF')}catch(_){};"
+             "o._6t=null,t.data.err?"},
+            {"var t=e.T6t(i,a,o,s,u,f,c,l);try{console.log('[TILEDBG] T6t done typeof='+typeof t)}catch(_){};",
+             "var t=e.T6t(i,a,o,s,u,f,c,l);try{console.log('[TILEDBG] T6t done typeof='+typeof t)}catch(_){};"
+             "try{if(t===undefined){var ta=e.A6t(i,a,o,s,u,f,c);console.log('[TILEDBG] aloneA6t ret='+typeof ta);"
+             "var oe=e.A6t;e.A6t=function(){return [{ba:{}}]};"
+             "var t2=e.T6t(i,a,o,s,u,f,c,l);console.log('[TILEDBG] mockA6t ret='+typeof t2);e.A6t=oe;"
+             "var t3=e.S6t([{ba:{}}],l);console.log('[TILEDBG] directS6t ret='+typeof t3);"
+             "var t4=e.T6t(i,a,o,s,u,f,c,l);console.log('[TILEDBG] realAgain ret='+typeof t4)}}catch(_){};"},
+            {"return isModernFetchSupported()?",
+             "return (console.log('[TILEDBG] modern='+isModernFetchSupported()),isModernFetchSupported())?"},
+            /* T6t split: is it the comma-return evaluation or S6t internals? */
+            {"return t=this.A6t(t,e,r,n,i,a,o),this.S6t(t,s)",
+             "t=this.A6t(t,e,r,n,i,a,o);var z=this.S6t(t,s);"
+             "try{console.log('[TILEDBG] split A6t='+typeof t+' S6t='+typeof z)}catch(_){};"
+             "try{console.log('[TILEDBG] preRet z='+typeof z)}catch(_){};return z"},
+            {"return Browser.amapRunTime&&!Browser.amapRunTime[\"data-decode-end\"]&&(Browser.amapRunTime[\"data-decode-end\"]=(new Date).getTime()),{nebulaDatas:r,amapRunTime:Browser.amapRunTime}",
+             "try{console.log('[TILEDBG] S6t ret n='+(r&&r.length))}catch(_){};"
+             "return Browser.amapRunTime&&!Browser.amapRunTime[\"data-decode-end\"]&&(Browser.amapRunTime[\"data-decode-end\"]=(new Date).getTime()),{nebulaDatas:r,amapRunTime:Browser.amapRunTime}"},
+            {"return Browser.amapRunTime&&!Browser.amapRunTime[\"data-decode-unzip\"]&&(Browser.amapRunTime[\"data-decode-unzip\"]=(new Date).getTime()),r}",
+             "try{console.log('[TILEDBG] A6t ret n='+(r&&r.length))}catch(_){};"
+             "return Browser.amapRunTime&&!Browser.amapRunTime[\"data-decode-unzip\"]&&(Browser.amapRunTime[\"data-decode-unzip\"]=(new Date).getTime()),r}"},
+        };
+        int nT = 0;
+        for(size_t ti = 0; ti < sizeof(kTileProbes)/sizeof(kTileProbes[0]); ++ti) {
+            size_t hp = out.find(kTileProbes[ti].find);
+            while(hp != std::string::npos) {
+                out.replace(hp, strlen(kTileProbes[ti].find), kTileProbes[ti].repl);
+                nT++;
+                hp = out.find(kTileProbes[ti].find, hp + strlen(kTileProbes[ti].repl));
+            }
+        }
+        fprintf(stderr, "[modpatch] TILEDBG probes=%d url=%s\n", nT, url.c_str());
+    }
+    /* TEMP EWEB_WRDBG: amap map-init forensics. The consumer (9110
+     * initializeMap) dies with "getAMapContext on object{}" while a late
+     * injected r.t(74894,23) probe succeeds - trace WHEN the 74894 factory
+     * (chunk 4894) actually runs vs what the consumer's await receives. */
+    if(getenv("EWEB_WRDBG") != nullptr) {
+        struct WrDbg { const char* urlNeedle; const char* find; const char* repl; };
+        static const WrDbg kWrDbg[] = {
+            {"chunks/4894-",
+             "74894:function(e,t,n){\"use strict\";Object.defineProperty(t,\"__esModule\",{value:!0})",
+             "74894:function(e,t,n){\"use strict\";console.log(\"WRDBG factory74894 enter\");Object.defineProperty(t,\"__esModule\",{value:!0})"},
+            {"chunks/9110-",
+             "let a=(await Promise.resolve().then(r.t.bind(r,74894,23))).default,o=await a.getAMapContext(",
+             "let __ns=await Promise.resolve().then(r.t.bind(r,74894,23));console.log(\"WRDBG ns=\"+typeof __ns+\" keys=\"+(__ns?Object.keys(__ns).join(\",\"):\"-\")+\" def=\"+typeof(__ns&&__ns.default));let a=__ns.default;console.log(\"WRDBG consumer a=\"+typeof a+\" gac=\"+typeof(a&&a.getAMapContext));o=await a.getAMapContext("},
+            /* webpack runtime d.t: log actual argc/args the bound call delivers */
+            {"",
+             "d.t=function(e,r){if(1&r&&(e=this(e)),",
+             "d.t=function(e,r){console.log(\"WRDBG t e=\"+e+\" r=\"+r+\" argc=\"+arguments.length);if(1&r&&(e=this(e)),"},
+        };
+        for(size_t wi = 0; wi < sizeof(kWrDbg)/sizeof(kWrDbg[0]); ++wi) {
+            if(url.find(kWrDbg[wi].urlNeedle) == std::string::npos) continue;
+            size_t hit = out.find(kWrDbg[wi].find);
+            if(hit == std::string::npos) {
+                fprintf(stderr, "[modpatch] WRMISS needle#%zu in %s\n", wi, url.c_str());
+                continue;
+            }
+            out.replace(hit, strlen(kWrDbg[wi].find), kWrDbg[wi].repl);
+            fprintf(stderr, "[modpatch] WRAPPLIED needle#%zu to %s\n", wi, url.c_str());
+        }
+    }
     /* ce23: permanent childLinkFn missing-node guard (see patch_ce23.py). The
      * bridge's dynamic text-run coalescing can shrink the link-time childNodes
      * snapshot below the compile-time pair count after ngIf/ngSwitch removes a
@@ -2223,6 +2398,35 @@ static bool jsIsTelemetryUrl(const std::string& url) {
     return false;
 }
 
+/* Pure page-analytics bundles (no security/token role): dropping them costs
+ * the site only its own reporting, while running them can burn seconds of
+ * interpreter time on the boot critical path (amap's mapTracker.js is a
+ * 357 KB obfuscated CPS state machine: 9 s alone, ahead of the map renderer).
+ * Security SDKs (AWSC/baxia) and polyfills stay out of this list - some sites
+ * need their tokens or shims for the app itself. EWEB_DROP_ANALYTICS=0 keeps
+ * the old skeleton-only behaviour for A/B. */
+static bool jsIsAnalyticsUrl(const std::string& url) {
+    static int s_on = -1;
+    if(s_on < 0) {
+        const char* e = getenv("EWEB_DROP_ANALYTICS");
+        s_on = (e != nullptr && atoi(e) == 0) ? 0 : 1;
+    }
+    if(!s_on || url.empty())
+        return false;
+    std::string u;
+    u.reserve(url.size());
+    for(char c : url)
+        u.push_back((char)tolower((unsigned char)c));
+    static const char* kNeedles[] = {
+        "beacon", "analytics", "retcode", "goldlog", "tracker", "telemetry",
+    };
+    for(const char* n : kNeedles) {
+        if(u.find(n) != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
 size_t EWebEngine::jsFindReadyPageScript() const
 {
     /* Async fetches hold no execution-order slot. An ordered (async=false)
@@ -2443,7 +2647,8 @@ bool EWebEngine::runNextPageScript()
              * miss and the app died before it ever fetched the feed. A parser-
              * extracted tail (the ad-portal case the budget guards) still drops
              * at the live budget. */
-            bool nextIsDynamic = (i < m_jsScriptEls.size() && m_jsScriptEls[i] != nullptr);
+            bool nextIsDynamic = (i < m_jsScriptEls.size() && m_jsScriptEls[i] != nullptr) ||
+                (i < m_jsScriptComboBase.size() && m_jsScriptComboBase[i] >= 0);
             /* A requeued watchdog-cut retry is in the same boat: it is the
              * second chance of a body the live budget could not finish, and
              * dropping it at the phase cap defeats the requeue (web.wechat.com:
@@ -2535,8 +2740,9 @@ bool EWebEngine::runNextPageScript()
         /* Render-critical window: while only the server-side skeleton paints,
          * drop telemetry/tracking bundles (see jsIsTelemetryUrl) so the app
          * chain behind them gets the VM. Report load so nothing awaits them. */
-        if(pageShowsSkeletonPlaceholder() &&
-           jsIsTelemetryUrl(i < m_jsScriptSrcs.size() ? m_jsScriptSrcs[i] : std::string())) {
+        if(jsIsAnalyticsUrl(i < m_jsScriptSrcs.size() ? m_jsScriptSrcs[i] : std::string()) ||
+           (pageShowsSkeletonPlaceholder() &&
+            jsIsTelemetryUrl(i < m_jsScriptSrcs.size() ? m_jsScriptSrcs[i] : std::string()))) {
             if(getenv("EWEB_SCRIPTDBG") != NULL)
                 fprintf(stderr, "[ewebview] jsdbg: post skip script %d (telemetry, skeleton) url=%.80s\n",
                         (int)i, m_jsScriptSrcs[i].c_str());
@@ -2681,6 +2887,8 @@ bool EWebEngine::runNextPageScript()
             m_jsScriptDone.push_back(1);
             m_jsScriptRan.push_back(0);
             m_jsScriptEls.push_back(nullptr);   /* keep the vectors aligned */
+            m_jsScriptComboBase.push_back(-1);
+            m_jsScriptComboEnd.push_back(-1);
             for(auto it = m_jsRunawaySrcs.begin(); it != m_jsRunawaySrcs.end(); ++it) {
                 if(*it == src) { m_jsRunawaySrcs.erase(it); break; }
             }
@@ -2786,6 +2994,24 @@ bool EWebEngine::runNextPageScript()
 void EWebEngine::jsFireScriptElEvent(size_t i, const char* type)
 {
     if(m_jsVm == nullptr || i >= m_jsScriptEls.size()) return;
+    /* Split CDN combo: one page script spread over several slots. Its "load"
+     * fires only once EVERY part ran (the element rides on the last part);
+     * an "error" on any part redirects to that owning slot so a failing
+     * middle component still settles the element's onerror. Without this,
+     * part 0's load ran Next's Script onLoad while the plugin parts behind
+     * it were still unexecuted (amap __initAES__ -> undefined plugin class). */
+    if(i < m_jsScriptComboBase.size() && m_jsScriptComboBase[i] >= 0) {
+        int base = m_jsScriptComboBase[i];
+        int end = (i < m_jsScriptComboEnd.size()) ? m_jsScriptComboEnd[i] : (int)i;
+        if(strcmp(type, "load") == 0) {
+            bool ready = true;
+            for(int j = base; j <= end; ++j)
+                if(j >= (int)m_jsScriptRan.size() || !m_jsScriptRan[j]) { ready = false; break; }
+            if(!ready) return;   /* keep the element parked on the last part */
+            if((int)i != end) { jsFireScriptElEvent((size_t)end, type); return; }
+        }
+        else if((int)i != end) { jsFireScriptElEvent((size_t)end, type); return; }
+    }
     void* el = m_jsScriptEls[i];
     m_jsScriptEls[i] = nullptr;   /* fire at most once per element */
     /* TEMP DIAGNOSTIC (taobao cna chain): show every load/error dispatch the
@@ -2802,6 +3028,27 @@ void EWebEngine::jsFireScriptElEvent(size_t i, const char* type)
     if(getenv("EWEB_SCRIPTDBG") != NULL)
         fprintf(stderr, "[scriptstep] script %zu %s listeners=%u ms\n",
                 i, type, (unsigned)(ticMs() - event_start));
+}
+
+/* Dispatch the queued "load" events of javascript:/data:/about:blank iframes
+ * (see m_jsIframeLoadEls / the src hook in jsElSetAttr). Fired from the timer
+ * poll so the dispatch lands AFTER the script that assigned src settled -
+ * the shim installs iframe.onload before the assignment, and a browser fires
+ * the frame's initial load asynchronously too. */
+void EWebEngine::jsFlushIframeLoadEvents()
+{
+    if(m_jsVm == nullptr || m_jsIframeLoadEls.empty()) return;
+    std::vector<void*> els;
+    els.swap(m_jsIframeLoadEls);
+    for(size_t i = 0; i < els.size(); ++i) {
+        void* el = els[i];
+        if(el == nullptr || !jsElIsLive(this, el)) continue;
+        if(getenv("EWEB_IFRAMEDBG") != nullptr)
+            fprintf(stderr, "[iframedbg] fire load el=%p\n", el);
+        jsVmEnter();
+        js_event_dispatch_simple(m_jsVm, el, "load", false);
+        jsVmExit();
+    }
 }
 
 void EWebEngine::jsNoteDynamicStylesheet(const std::string& url, void* link_el)
@@ -2980,6 +3227,7 @@ void EWebEngine::jsDynamicScriptInserted(void* script_el)
      * <script src> queue does, so each part gets its own run budget. The inline
      * body (srcabs empty) passes through ewebSplitComboUrl untouched. */
     std::vector<std::string> parts = ewebSplitComboUrl(srcabs);
+    size_t comboFirst = m_jsScripts.size();
     for(size_t k = 0; k < parts.size(); ++k) {
         bool external = !parts[k].empty();
         m_jsScripts.push_back(external ? std::string() : body);
@@ -2996,9 +3244,14 @@ void EWebEngine::jsDynamicScriptInserted(void* script_el)
         m_jsScriptDone.push_back(external ? 0 : 1);
         m_jsScriptRan.push_back(0);
         /* Remember the element so the ordered run can fire load/error on it
-         * (see m_jsScriptEls). Only part 0 of a split combo owns the element;
-         * its load fires when that first part runs. */
-        m_jsScriptEls.push_back(k == 0 ? script_el : nullptr);
+         * (see m_jsScriptEls). A split combo is ONE page script: the element
+         * rides on the LAST part and its load waits until every part ran
+         * (jsFireScriptElEvent), matching the single-body browser semantics
+         * Next's Script onLoad relies on (amap __initAES__). */
+        m_jsScriptEls.push_back(k == parts.size() - 1 ? script_el : nullptr);
+        m_jsScriptComboBase.push_back(parts.size() > 1 ? (int)comboFirst : -1);
+        m_jsScriptComboEnd.push_back(parts.size() > 1
+                                     ? (int)(comboFirst + parts.size() - 1) : -1);
         if(external) {
             EWebTask task;
             task.url = parts[k];
@@ -3161,6 +3414,8 @@ bool EWebEngine::applyJsWriteBuffer()
     if(m_buildContainer) { delete m_buildContainer; m_buildContainer = nullptr; }
     m_jsScripts.clear();
     m_jsScriptEls.clear();
+    m_jsScriptComboBase.clear();
+    m_jsScriptComboEnd.clear();
     m_jsCurScriptEl = nullptr;
     m_jsCurScriptElUrl.clear();
     EWEB_LOG("[ewebview] js: document.write spliced %d byte(s), reparse #%d\n",
@@ -3250,6 +3505,23 @@ void EWebEngine::jsVmEnter(bool appScript)
     bool retryRun = (m_jsCurScriptSrc != nullptr && !m_jsCurScriptSrc->empty() &&
         std::find(m_jsRequeuedSrcs.begin(), m_jsRequeuedSrcs.end(),
                   *m_jsCurScriptSrc) != m_jsRequeuedSrcs.end());
+    /* A live software WebGL canvas rasterizes WHOLE map frames inside one JS
+     * callback (baidu mapgl: geometry passes into an FBO, then the composite
+     * pass onto the default fb). At retina size that legitimately exceeds the
+     * short live budget; cutting the callback mid-frame leaves the FBO drawn
+     * but never composited, so the canvas stays at its clear color forever
+     * (and 3 cuts drop the page's JS entirely). Grant such pages the skeleton
+     * ceiling for EVERY run, like module builds; kJsRunAbortMax still drops a
+     * task that truly runs away. */
+    bool webglRun = jsWebGlActive();
+    /* A/B gate: EWEB_GL_LONGBUDGET=0 restores the pre-fix short live budget
+     * for WebGL pages (to isolate boot-latency regressions). */
+    static int s_glLongBudget = -1;
+    if(s_glLongBudget < 0) {
+        const char* e = getenv("EWEB_GL_LONGBUDGET");
+        s_glLongBudget = (e != nullptr && atoi(e) == 0) ? 0 : 1;
+    }
+    if(!s_glLongBudget) webglRun = false;
     m_jsRunDeadline = m_jsEnterAt +
         ((m_jsPrePaintAt != 0) ? EWEB_JS_BUDGET(kJsRunBudgetMs)
                                : (jsSkeletonProbeCached() ||
@@ -3257,13 +3529,19 @@ void EWebEngine::jsVmEnter(bool appScript)
                                   m_jsBuildHasModules ||
                                   m_jsStreamingSsr ||
                                   retryRun ||
+                                  webglRun ||
                                   s_forceSkelBudget)
                                       ? EWEB_JS_BUDGET(kJsRunBudgetSkeletonMs)
                                       : EWEB_JS_BUDGET(kJsRunBudgetLiveMs));
+    m_jsRunLong = (m_jsRunDeadline - m_jsEnterAt) > EWEB_JS_BUDGET(kJsRunBudgetLiveMs) &&
+                  jsWebGlActive();
+    m_jsSpinPc = (uint32_t)m_jsVm->pc;
+    m_jsSpinAt = m_jsEnterAt;
+    m_jsSpinGl = js_webgl_work_seq();
     if(getenv("EWEB_SCRIPTRANDBG") != nullptr)
-        fprintf(stderr, "[budgetdbg] enter app=%d retry=%d skel=%d latch=%d mods=%d budget=%u url=%.60s\n",
+        fprintf(stderr, "[budgetdbg] enter app=%d retry=%d skel=%d latch=%d mods=%d webgl=%d budget=%u url=%.60s\n",
             (int)appScript, (int)retryRun, (int)jsSkeletonProbeCached(),
-            (int)m_postSwapSkelLatch, (int)m_jsBuildHasModules,
+            (int)m_postSwapSkelLatch, (int)m_jsBuildHasModules, (int)webglRun,
             (unsigned)(m_jsRunDeadline - m_jsEnterAt),
             (m_jsCurScriptSrc != nullptr ? m_jsCurScriptSrc->c_str() : "(cb)"));
     m_jsEnterGen = m_buildAbortGen;
@@ -3579,6 +3857,50 @@ void EWebEngine::jsOnVmStep(struct st_vm* vm)
     if(s_nobudget)
         return;
     uint64_t now = ticMs();
+    /* Spin cut: a long-budget run on a software-WebGL page whose pc stays in a
+     * GL work sequence frozen is a pure-JS busy-wait (a CPS state-machine poll
+     * can wander a wide pc range, so the GL sequence - not pc locality - is
+     * the discriminator)
+     * (baidu mapgl's rAF callback waits for a condition that only ANOTHER
+     * engine-loop turn can satisfy - a MessageChannel dispatch / fetch settle).
+     * Letting it hold the long budget monopolizes the engine until the app's
+     * own ~25 s fallback timeout, three times over, which is what turned a
+     * seconds-fast boot into ~110 s. Cut it at the live budget like before;
+     * the next turn satisfies the condition and the re-armed callback finishes
+     * at once. Real render frames keep advancing the GL sequence (draws /
+     * uploads), so they are never cut here. A per-page cap lets a genuinely
+     * long tight compute loop run after repeated cuts. EWEB_GL_SPINCUT=0 disables. */
+    static int s_spincut = -1;
+    if(s_spincut < 0) {
+        const char* e = getenv("EWEB_GL_SPINCUT");
+        s_spincut = (e != nullptr && atoi(e) == 0) ? 0 : 1;
+    }
+    if(getenv("EWEB_SPINCUTDBG") != nullptr) {
+        static uint64_t s_pl = 0;
+        if(now - s_pl >= 1000) {
+            s_pl = now;
+            fprintf(stderr, "[spinprobe] long=%d deadline=%llu enter=%llu now=%llu glseq=%lu anchor=%lu cuts=%d pc=%u depth=%d\n",
+                (int)m_jsRunLong, (unsigned long long)m_jsRunDeadline,
+                (unsigned long long)m_jsEnterAt, (unsigned long long)now,
+                js_webgl_work_seq(), m_jsSpinGl, m_jsSpinCuts,
+                (unsigned)vm->pc, (int)vm->call_depth);
+        }
+    }
+    if(s_spincut && m_jsRunLong && m_jsSpinCuts < 12) {
+        unsigned long gseq = js_webgl_work_seq();
+        if(gseq != m_jsSpinGl) {
+            m_jsSpinPc = (uint32_t)vm->pc;
+            m_jsSpinAt = now;
+            m_jsSpinGl = gseq;
+        } else if(now - m_jsSpinAt >= EWEB_JS_BUDGET(kJsRunBudgetLiveMs)) {
+            m_jsSpinCuts++;
+            fprintf(stderr, "[spincut] busy-wait cut #%d pc=%u depth=%d after %llums (glseq=%lu)\n",
+                m_jsSpinCuts, (unsigned)vm->pc, (int)vm->call_depth,
+                (unsigned long long)(now - m_jsSpinAt), gseq);
+            vm->terminated = true;
+            return;
+        }
+    }
     if(m_jsRunDeadline != 0 && now > m_jsRunDeadline) {
         if(getenv("MARIO_RUNEXIT") != nullptr)
             fprintf(stderr, "[RUNEXIT] stephook BUDGET terminate pc=%u depth=%d over=%llums\n",
@@ -3709,6 +4031,10 @@ int EWebEngine::jsPollTimers()
         m_jsEnterAt = 0;
         return 0;
     }
+    /* javascript:/data:/about:blank iframes queued by jsElSetAttr: deliver
+     * their "load" before the timer drain so an onload that arms timers or
+     * installs contentWindow.onresize takes effect this same tick. */
+    jsFlushIframeLoadEvents();
     /* EWEB_INJECT_AT_MS=<ms> + EWEB_INJECT_JS=<file>: run the file once in page
      * scope when the engine clock passes <ms> after the first timer poll. The
      * anchor-based hook fires pre-swap (its timers/DOM die in BUILD_SWAP_DOC);
@@ -4221,6 +4547,39 @@ void EWebEngine::jsElSetHtml(void* ctx, void* el, const char* html)
      * fetches and renders instead of being flattened to text. */
     if(self != nullptr && e->get_document() != nullptr) {
         js_apply_inner_html(e, frag, &self->m_jsDetached);
+        /* A <script> whose body arrives via innerHTML AFTER the element was
+         * spliced into the tree must still run. React commits a new element
+         * by inserting it first and applying dangerouslySetInnerHTML after,
+         * so the insertion hook (jsDynamicScriptInserted) saw an empty body
+         * and queued nothing - amap's SSR next/script rows (_AMapService-custom
+         * setting window.___onAPILoaded / _AMapSecurityConfig, performance)
+         * stayed inert in the DOM, the JSAPI threw "Can not find callback"
+         * and the map never initialised. A browser executes such a script
+         * once its text lands; queue it here. The empty-body insert never
+         * created a slot, so this cannot double-run; a script still detached
+         * stays the insertion hook's job (it reads the now-filled body). */
+        {
+            const char* stn = e->get_tagName();
+            if(getenv("EWEB_SETHTMLDBG") != nullptr && stn != nullptr && strcmp(stn, "script") == 0) {
+                litehtml::element* r0 = e;
+                while(r0->parent() != nullptr) r0 = r0->parent();
+                litehtml::document* d0 = e->get_document();
+                std::string tb; e->get_text(tb);
+                fprintf(stderr, "[sethtmldbg] script len=%zu frag.empty=%d src=%s connected=%d text.len=%zu id=%s\n",
+                        frag.size(), frag.empty() ? 1 : 0,
+                        e->get_attr("src", nullptr) ? e->get_attr("src", nullptr) : "(none)",
+                        (d0 != nullptr && d0->root() != nullptr && r0 == d0->root()) ? 1 : 0,
+                        tb.size(), e->get_attr("id", nullptr) ? e->get_attr("id", nullptr) : "(none)");
+            }
+            if(stn != nullptr && strcmp(stn, "script") == 0 && !frag.empty() &&
+               e->get_attr("src", nullptr) == nullptr) {
+                litehtml::element* root = e;
+                while(root->parent() != nullptr) root = root->parent();
+                litehtml::document* sdoc = e->get_document();
+                if(sdoc != nullptr && sdoc->root() != nullptr && root == sdoc->root())
+                    self->jsDynamicScriptInserted(e);
+            }
+        }
         /* A fragment assigned to innerHTML can carry whole <style> blocks
          * (head.innerHTML += ...): scan its raw text for @font-face too. */
         if(frag.find("@font-face") != std::string::npos) {
@@ -4351,6 +4710,19 @@ void EWebEngine::jsElSetAttr(void* ctx, void* el, const char* name, const char* 
         const char* old_src = e->get_attr("src", nullptr);
         late_script_src = (tn != nullptr && strcmp(tn, "script") == 0 &&
                            (old_src == nullptr || old_src[0] == 0));
+        /* A javascript:/data:/about:blank iframe has no fetch behind it:
+         * load_iframe drops non-http(s) payloads, so nothing would ever fire
+         * its "load". Size-watcher shims (amap watchSize) park their recovery
+         * on iframe.onload -> contentWindow.onresize; queue the element so
+         * the next timer poll dispatches "load" asynchronously, exactly like
+         * a browser settling the frame's initial about:blank document. Only
+         * the FIRST non-empty src qualifies (same rule as late_script_src). */
+        if(tn != nullptr && strcmp(tn, "iframe") == 0 &&
+           (old_src == nullptr || old_src[0] == 0) &&
+           (strncasecmp(value, "javascript:", 11) == 0 ||
+            strncasecmp(value, "data:", 5) == 0 ||
+            strcasecmp(value, "about:blank") == 0))
+            self->m_jsIframeLoadEls.push_back(e);
     }
     /* Writing .value / .checked goes to the widget so the edit buffer and the
      * drawn text stay the single source of truth (setValue re-syncs the
@@ -5410,6 +5782,21 @@ void EWebEngine::jsForceReflow()
      * the engine loop paints on its next frame. Only runs when dirty, so
      * clean reads stay cheap. */
     if(m_doc == nullptr || m_buildDoc != nullptr) return;
+    /* A runtime-injected <style> (cssinjs / style-loader) only marks the style
+     * dirty; the engine loop restyles on a later tick. A synchronous geometry
+     * read right after the injection would otherwise lay out with the OLD
+     * styles: amap's JSAPI appends .amap-container{height:100vh} then immediately
+     * reads container.clientHeight, got 0, and derived a NaN map center (no
+     * tiles ever fetched). Mirror the browser's forced style-recalc + reflow on
+     * geometry reads by flushing any pending restyle before rendering. */
+    if(m_needsStyleUpdate) {
+        m_doc->abort_style_step();
+        m_styleStepInFlight = false;
+        m_doc->update_master_styles();
+        m_needsStyleUpdate = false;
+        m_styleNeedSince = 0;
+        m_needsLayout = true;   /* restyle invalidates the laid-out boxes */
+    }
     if(!m_needsLayout) return;
     m_doc->render(m_clientWidth);
     m_needsLayout = false;
@@ -5633,11 +6020,12 @@ void* EWebEngine::jsElFromPoint(void* ctx, int x, int y)
  * border box jsElGetRect reports minus the borders. */
 void EWebEngine::jsElGetClientSize(void* ctx, void* el, int* w, int* h)
 {
-    (void)ctx;
+    EWebEngine* self = (EWebEngine*)ctx;
     if(w) *w = 0;
     if(h) *h = 0;
     if(el == nullptr) return;
     litehtml::element* e = (litehtml::element*)el;
+    if(self != nullptr) self->jsForceReflow();
     if(e->get_display() == litehtml::display_none) return;
     litehtml::position p = e->get_placement();
     litehtml::margins pad = e->get_paddings();
@@ -6137,13 +6525,15 @@ static const char* js_resp_header(const eweb_http_response_t* resp, const char* 
 
 bool EWebEngine::jsWebRequest(void* ctx, const char* method, const char* url,
                               const char* headers, const char* body,
-                              int* status, char** out_body, char** out_headers)
+                              int* status, char** out_body, char** out_headers,
+                              int* out_body_len)
 {
     EWebEngine* self = (EWebEngine*)ctx;
     if(self == nullptr || url == nullptr || url[0] == 0) return false;
     if(status != nullptr) *status = 0;
     if(out_body != nullptr) *out_body = nullptr;
     if(out_headers != nullptr) *out_headers = nullptr;
+    if(out_body_len != nullptr) *out_body_len = 0;
 
     /* Relative refs resolve against the document the script is running in,
      * exactly like <script src> does. */
@@ -6151,14 +6541,20 @@ bool EWebEngine::jsWebRequest(void* ctx, const char* method, const char* url,
     if(full.empty()) return false;
 
     if(!jsWebRequestRaw(&self->m_port, method, full, headers, body,
-                        self->jsDocumentUrl(), status, out_body, out_headers))
+                        self->jsDocumentUrl(), status, out_body, out_headers,
+                        out_body_len))
         return false;
     /* The bridge adopts both outputs and frees them with mario_free, so they
-     * must be mario-owned; the raw helper malloc's (worker-thread safe). */
+     * must be mario-owned; the raw helper malloc's (worker-thread safe).
+     * Copy by the reported byte length, NOT strlen: binary bodies (pbf
+     * tiles served to responseType "arraybuffer") carry embedded NULs. */
     if(out_body != nullptr && *out_body != nullptr) {
-        char* mb = (char*)mario_malloc((uint32_t)strlen(*out_body) + 1);
+        int n = (out_body_len != nullptr) ? *out_body_len : (int)strlen(*out_body);
+        if(n < 0) n = 0;
+        char* mb = (char*)mario_malloc((uint32_t)n + 1);
         if(mb == nullptr) { free(*out_body); *out_body = nullptr; return false; }
-        strcpy(mb, *out_body);
+        if(n > 0) memcpy(mb, *out_body, (size_t)n);
+        mb[n] = 0;
         free(*out_body);
         *out_body = mb;
     }
@@ -6170,15 +6566,114 @@ bool EWebEngine::jsWebRequest(void* ctx, const char* method, const char* url,
     return true;
 }
 
+/* createImageBitmap decode hook: the port's image decoder already handles
+ * PNG8/PNG24/JPEG/WebP; flipY mirrors rows in place before the bridge takes
+ * ownership of the surface (released via jsWebImageFree). */
+void* EWebEngine::jsWebImageDecode(void* ctx, const uint8_t* data, int size,
+                                   int flip_y, int* w, int* h)
+{
+    EWebEngine* self = (EWebEngine*)ctx;
+    if(w != nullptr) *w = 0;
+    if(h != nullptr) *h = 0;
+    if(self == nullptr || data == nullptr || size <= 0) return nullptr;
+    const eweb_port_t* port = &self->m_port;
+    if(port->image.decode == nullptr) return nullptr;
+    eweb_surface_t* s = port->image.decode(port->image.ud, data, size);
+    if(s == nullptr) return nullptr;
+    int sw = 0, sh = 0;
+    if(port->gfx.surface_dims != nullptr)
+        port->gfx.surface_dims(port->gfx.ud, s, &sw, &sh);
+    if(sw <= 0 || sh <= 0) {
+        if(port->gfx.surface_free != nullptr)
+            port->gfx.surface_free(port->gfx.ud, s);
+        return nullptr;
+    }
+    if(flip_y != 0 && port->gfx.surface_pixels != nullptr) {
+        int pw = 0, ph = 0;
+        uint32_t* px = port->gfx.surface_pixels(port->gfx.ud, s, &pw, &ph);
+        if(px != nullptr && pw == sw && ph == sh) {
+            for(int y = 0; y < sh / 2; ++y) {
+                uint32_t* ra = px + (size_t)y * pw;
+                uint32_t* rb = px + (size_t)(sh - 1 - y) * pw;
+                for(int x = 0; x < pw; ++x) {
+                    uint32_t t = ra[x]; ra[x] = rb[x]; rb[x] = t;
+                }
+            }
+        }
+    }
+    if(w != nullptr) *w = sw;
+    if(h != nullptr) *h = sh;
+    return (void*)s;
+}
+
+void EWebEngine::jsWebImageFree(void* ctx, void* bitmap)
+{
+    EWebEngine* self = (EWebEngine*)ctx;
+    if(self == nullptr || bitmap == nullptr) return;
+    if(self->m_port.gfx.surface_free != nullptr)
+        self->m_port.gfx.surface_free(self->m_port.gfx.ud, (eweb_surface_t*)bitmap);
+}
+
+/* createImageBitmap(img) source: pixel dims of the container-owned surface
+ * returned by jsCanvasBitmapFromElement (borrowed - never freed here). */
+void EWebEngine::jsWebBitmapDims(void* ctx, void* bitmap, int* w, int* h)
+{
+    EWebEngine* self = (EWebEngine*)ctx;
+    if(w != nullptr) *w = 0;
+    if(h != nullptr) *h = 0;
+    if(self == nullptr || bitmap == nullptr) return;
+    const eweb_gfx_t& gfx = self->m_port.gfx;
+    if(gfx.surface_dims != nullptr)
+        gfx.surface_dims(gfx.ud, (eweb_surface_t*)bitmap, w, h);
+}
+
 bool EWebEngine::jsWebRequestRaw(const eweb_port_t* port, const char* method,
                                  const std::string& url, const char* headers,
                                  const char* body, const std::string& base_url,
-                                 int* status, char** out_body, char** out_headers)
+                                 int* status, char** out_body, char** out_headers,
+                                 int* out_body_len)
 {
     if(port == nullptr || url.empty()) return false;
     if(status != nullptr) *status = 0;
     if(out_body != nullptr) *out_body = nullptr;
     if(out_headers != nullptr) *out_headers = nullptr;
+    if(out_body_len != nullptr) *out_body_len = 0;
+
+    /* data: URLs are pure in-memory payloads - no network round trip. The
+     * baidu-map text atlas leg fetches its PNG sprite sheet this way inside
+     * the tile worker; routing it through net.request fails (ok=0) and the
+     * whole label chain dies on the fetch reject. */
+    if(url.compare(0, 5, "data:") == 0) {
+        int n = 0;
+        uint8_t* bytes = EWebContainer::decodeDataURL(url, &n);
+        if(bytes == nullptr) return false;
+        if(status != nullptr) *status = 200;
+        if(out_body != nullptr) *out_body = (char*)bytes;
+        else free(bytes);
+        if(out_body_len != nullptr) *out_body_len = n;
+        if(out_headers != nullptr) {
+            /* MIME from the meta segment before the first ';' (base64 flag
+             * and charset params are not part of the type). */
+            size_t comma = url.find(',');
+            std::string mime = "text/plain";
+            if(comma != std::string::npos) {
+                std::string meta = url.substr(5, comma - 5);
+                size_t semi = meta.find(';');
+                if(semi != std::string::npos) meta = meta.substr(0, semi);
+                if(!meta.empty()) mime = meta;
+            }
+            std::string h = "Content-Type: " + mime + "\r\n";
+            /* Raw-helper contract: outputs are plain malloc'd (the caller
+             * copies them into mario-owned memory and free()s these). */
+            char* mh = (char*)malloc(h.size() + 1);
+            if(mh != nullptr) {
+                memcpy(mh, h.c_str(), h.size() + 1);
+                *out_headers = mh;
+            }
+        }
+        return true;
+    }
+
     if(!port->net.request || !port->net.free_response) return false;
 
     std::string full = url;
@@ -6325,6 +6820,7 @@ bool EWebEngine::jsWebRequestRaw(const eweb_port_t* port, const char* method,
         if(n > 0) memcpy(ob, resp.body, (size_t)n);
         ob[n] = 0;
         *out_body = ob;
+        if(out_body_len != nullptr) *out_body_len = n;
     }
     if(out_headers != nullptr) {
         std::string block;
@@ -6455,7 +6951,8 @@ void* EWebEngine::jsPrefetchWorker(void* arg)
         int status = 0;
         char* body = nullptr;
         bool ok = jsWebRequestRaw(&self->m_port, "GET", url, "Accept: */*",
-                                  nullptr, self->jsDocumentUrl(), &status, &body, nullptr);
+                                  nullptr, self->jsDocumentUrl(), &status, &body, nullptr,
+                                  nullptr);
         ok = ok && body != nullptr && status >= 200 && status < 300;
 
         /* A navigation may have flushed the pool while this fetch was in
@@ -6824,7 +7321,8 @@ mstr_t* EWebEngine::jsModuleLoad(vm_t* vm, const char* spec)
         return nullptr;
     }
     if(cached == 0) {
-        bool ok = jsWebRequest(self, "GET", spec, "Accept: */*", nullptr, &status, &body, nullptr);
+        bool ok = jsWebRequest(self, "GET", spec, "Accept: */*", nullptr, &status, &body, nullptr,
+                               nullptr);
         if(!ok || body == nullptr || status < 200 || status >= 300) {
             EWEB_LOG("[ewebview] js: module fetch failed (%d) %s\n", status, spec);
             if(body != nullptr) mario_free(body);
@@ -7183,6 +7681,15 @@ void EWebEngine::registerWebNatives(struct st_vm* vm)
     /* Async fetch worker: same implementation (jsWebRequestRaw is thread-safe),
      * called from a detached pthread spawned by js_web.c's native_fetch. */
     cb.http_request_worker = jsWebRequest;
+    /* createImageBitmap: decode encoded image bytes through the port decoder
+     * (baidu mapgl's worker fetches per-tile text atlas PNGs and hands them to
+     * createImageBitmap with imageOrientation:"flipY"). */
+    cb.image_decode = jsWebImageDecode;
+    cb.image_free = jsWebImageFree;
+    /* createImageBitmap(img): amap's DOM icon loader hands a loaded <img>
+     * element; borrow the container's decoded surface (never image_free). */
+    cb.bitmap_from_element = jsCanvasBitmapFromElement;
+    cb.bitmap_dims = jsWebBitmapDims;
 
     if(!js_register_web_natives(vm, &cb)) {
         EWEB_LOG("[ewebview] js: web native registration failed\n");
@@ -7448,6 +7955,7 @@ void EWebEngine::jsMaybeRecoverPage()
     if(m_jsDisabledAt != 0 && (ticMs() - m_jsDisabledAt) < 1500) return;
     m_jsPageDisabled = false;
     m_jsAbortCount = 0;
+    m_jsSpinCuts = 0;
     m_jsDisabledAt = 0;
     fprintf(stderr, "[jsdbg] page JS re-enabled after watchdog cooldown (user activity)\n");
 }

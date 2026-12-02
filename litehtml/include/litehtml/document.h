@@ -304,8 +304,11 @@ namespace litehtml
 		 * a body; the same create_node path a full parse uses builds the nodes,
 		 * so attributes/images behave identically. The caller parents and styles
 		 * them (style_detached_subtree + parse_styles), which runs parse_attributes
-		 * so an <img> resolves its src and queues a fetch. */
-		void create_fragment(const tchar_t* html, elements_vector& out);
+		 * so an <img> resolves its src and queues a fetch. `context_tag` is the
+		 * innerHTML target's tag (HTML fragment parsing algorithm): a script /
+		 * style / title / textarea context switches the tokenizer to rawtext so
+		 * the body survives verbatim instead of being parsed as markup. */
+		void create_fragment(const tchar_t* html, elements_vector& out, const tchar_t* context_tag = nullptr);
 	
 	private:
 		litehtml::uint_ptr	add_font(const tchar_t* name, int size, const tchar_t* weight, const tchar_t* style, const tchar_t* decoration, font_metrics* fm);

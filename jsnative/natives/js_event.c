@@ -1209,6 +1209,18 @@ bool js_event_dispatch_mouse(vm_t* vm, js_element_t el, const char* type,
     return js_event_dispatch(vm, &in);
 }
 
+/* Pixel deltas plus the legacy units: +/-120 per notch, sign opposite to the
+ * pixel delta. */
+static void ev_fill_wheel(vm_t* vm, var_t* ev, int delta_x, int delta_y, int wheel_delta) {
+    ev_set_int(vm, ev, "deltaX", delta_x);
+    ev_set_int(vm, ev, "deltaY", delta_y);
+    ev_set_int(vm, ev, "deltaZ", 0);
+    ev_set_int(vm, ev, "deltaMode", 0);   /* DOM_DELTA_PIXEL */
+    ev_set_int(vm, ev, "wheelDelta", wheel_delta);
+    ev_set_int(vm, ev, "wheelDeltaX", 0);
+    ev_set_int(vm, ev, "wheelDeltaY", wheel_delta);
+}
+
 bool js_event_dispatch_wheel(vm_t* vm, js_element_t el, int x, int y,
                              int scroll_x, int scroll_y,
                              int delta_x, int delta_y, int wheel_delta) {
@@ -1226,10 +1238,11 @@ bool js_event_dispatch_wheel(vm_t* vm, js_element_t el, int x, int y,
     in.scroll_y = scroll_y;
     var_t* ev = ev_new(vm, &in);
     if(ev == NULL) return true;
-    ev_set_int(vm, ev, "deltaX", delta_x);
-    ev_set_int(vm, ev, "deltaY", delta_y);
-    ev_set_int(vm, ev, "deltaZ", 0);
-    ev_set_int(vm, ev, "deltaMode", 0);   /* DOM_DELTA_PIXEL */
+    /* Both events are WheelEvents carrying the full field set, as in Chrome:
+     * handlers bound to "mousewheel" still read deltaY/deltaMode (Baidu Map's
+     * deep-zoom wheel does arithmetic on deltaY and wheelDelta of the same
+     * event), and "wheel" handlers still read the legacy wheelDelta. */
+    ev_fill_wheel(vm, ev, delta_x, delta_y, wheel_delta);
     /* ev_dispatch_on refs then unrefs, releasing ev_new's ownership. */
     bool ok1 = ev_dispatch_on(vm, ev_state(vm), JS_EVENT_ON_ELEMENT, el, ev);
 
@@ -1246,10 +1259,7 @@ bool js_event_dispatch_wheel(vm_t* vm, js_element_t el, int x, int y,
     in.scroll_y = scroll_y;
     ev = ev_new(vm, &in);
     if(ev == NULL) return ok1;
-    /* Legacy units: +/-120 per notch, sign opposite to the pixel delta. */
-    ev_set_int(vm, ev, "wheelDelta", wheel_delta);
-    ev_set_int(vm, ev, "wheelDeltaX", 0);
-    ev_set_int(vm, ev, "wheelDeltaY", wheel_delta);
+    ev_fill_wheel(vm, ev, delta_x, delta_y, wheel_delta);
     bool ok2 = ev_dispatch_on(vm, ev_state(vm), JS_EVENT_ON_ELEMENT, el, ev);
     return ok1 && ok2;
 }

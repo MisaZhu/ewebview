@@ -27,7 +27,24 @@ EWebCanvas::EWebCanvas(const eweb_port_t* port, const std::string& id, int w, in
         return;
     m_bmp = m_port->gfx.surface_new(m_port->gfx.ud, m_w, m_h);
     if(m_bmp != nullptr && m_port->gfx.surface_clear)
-        m_port->gfx.surface_clear(m_port->gfx.ud, m_bmp, 0xFF000000u);   /* surface_new leaves the buffer undefined */
+        m_port->gfx.surface_clear(m_port->gfx.ud, m_bmp, 0x00000000u);   /* transparent: canvas starts empty per HTML */
+}
+
+void EWebCanvas::resize(int w, int h)
+{
+    if(w <= 0) w = 300;   /* HTML canvas default */
+    if(h <= 0) h = 150;
+    if(w == m_w && h == m_h) return;
+    if(m_port->gfx.surface_new == nullptr) return;
+    eweb_surface_t* nb = m_port->gfx.surface_new(m_port->gfx.ud, w, h);
+    if(nb == nullptr) return;
+    if(m_port->gfx.surface_clear)
+        m_port->gfx.surface_clear(m_port->gfx.ud, nb, 0x00000000u);
+    if(m_bmp != nullptr && m_port->gfx.surface_free)
+        m_port->gfx.surface_free(m_port->gfx.ud, m_bmp);
+    m_bmp = nb;
+    m_w = w;
+    m_h = h;
 }
 
 EWebCanvas::~EWebCanvas()
@@ -193,8 +210,44 @@ void EWebCanvas::setPixel(int x, int y, uint32_t color)
 
 uint32_t EWebCanvas::getPixel(int x, int y) const
 {
+    ensureSync();   /* pending WebGL draws must land before any readback */
     if(m_bmp == nullptr || m_port->gfx.get_pixel == nullptr) return 0;
     return m_port->gfx.get_pixel(m_port->gfx.ud, m_bmp, x, y);
+}
+
+/* Bulk row push for the software WebGL flush: one call per framebuffer row
+ * instead of one indirect call per pixel. Writes straight into the backing
+ * store with the SAME logical->device mapping as gfx.set_pixel: a dpr-scaled
+ * backing gets each logical pixel's whole dpr x dpr device block filled, so
+ * the box-average composite cannot dilute the alpha (see ek_set_pixel). */
+void EWebCanvas::setPixels(int x, int y, int w, const uint32_t* argb)
+{
+    if(m_bmp == nullptr || argb == nullptr || w <= 0) return;
+    int dw = 0, dh = 0;
+    uint32_t* px = (m_port->gfx.surface_pixels != nullptr)
+        ? m_port->gfx.surface_pixels(m_port->gfx.ud, m_bmp, &dw, &dh)
+        : nullptr;
+    if(px == nullptr || dw <= 0 || dh <= 0 || m_w <= 0 || dw % m_w != 0) {
+        /* No direct buffer (or non-integral scale): fall back to set_pixel. */
+        if(m_port->gfx.set_pixel != nullptr)
+            for(int i = 0; i < w; ++i)
+                m_port->gfx.set_pixel(m_port->gfx.ud, m_bmp, x + i, y, argb[i]);
+        return;
+    }
+    int d = dw / m_w; if(d < 1) d = 1;
+    int dy = y * d;
+    if(dy < 0 || dy >= dh) return;
+    int bh = d; if(dy + bh > dh) bh = dh - dy;
+    for(int i = 0; i < w; ++i) {
+        int bx = (x + i) * d;
+        if(bx < 0 || bx >= dw) continue;
+        int bw = d; if(bx + bw > dw) bw = dw - bx;
+        uint32_t c = argb[i];
+        for(int by = 0; by < bh; ++by) {
+            uint32_t* row = px + (size_t)(dy + by) * (size_t)dw + bx;
+            for(int k = 0; k < bw; ++k) row[k] = c;
+        }
+    }
 }
 
 /* drawImage / patterns. `src` is always an eweb_surface_t* - an anonymous

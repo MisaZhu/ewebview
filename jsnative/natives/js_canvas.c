@@ -38,6 +38,8 @@ extern "C" {
 
 #include "js_canvas.h"
 #include "js_webgl.h"
+#include "js_web.h"
+#include "js_natives_priv.h"
 #include <string.h>
 #include <strings.h>
 #include <stdio.h>
@@ -218,6 +220,14 @@ typedef struct js_canvas_state {
     js_canvas_callbacks_t cb;
     js_canvas_ctx**       ctxs;     /* registry: one per live canvas handle */
     int                   ctxs_n, ctxs_cap;
+    /* WebGL contexts: one per canvas handle (spec: repeated getContext with
+     * the same id returns the SAME context; a canvas locked to one kind
+     * returns null for the other). Without this cache every amap module
+     * re-getContext built a fresh framebuffer and flushes overwrote each
+     * other, leaving the composited map empty (fix174). */
+    void**                gl_cv;    /* canvas handle per entry */
+    var_t**               gl_var;   /* pinned ctx var per entry */
+    int                   gl_n, gl_cap, gl_vcap;
     /* Live gradients/patterns. Kept here so a CanvasGradient instance that
      * JS dropped but is still referenced as fillStyle stays alive, and so
      * vm_close can release everything the bridge allocated. */
@@ -343,6 +353,10 @@ static void canvas_state_free(void* p) {
     if(st == NULL) return;
     for(int i = 0; i < st->ctxs_n; ++i) cv_ctx_free(st->ctxs[i]);
     if(st->ctxs != NULL) mario_free(st->ctxs);
+    for(int i = 0; i < st->gl_n; ++i)
+        if(st->gl_var[i] != NULL) var_unref(st->gl_var[i]);
+    if(st->gl_cv != NULL) mario_free(st->gl_cv);
+    if(st->gl_var != NULL) mario_free(st->gl_var);
     for(int i = 0; i < st->grads_n; ++i) cv_grad_free(st->grads[i]);
     if(st->grads != NULL) mario_free(st->grads);
     for(int i = 0; i < st->pats_n; ++i) cv_pat_free(st->pats[i]);
@@ -3102,6 +3116,9 @@ static int cv_resolve_image(js_canvas_state* st, var_t* img, void** out_bmp, int
              * treat as the ctx's canvas. */
             js_canvas_ctx* oc = (js_canvas_ctx*)img->value;
             bmp = oc->canvas;
+        } else if(!strcmp(cname, "ImageBitmap")) {
+            /* createImageBitmap result: raw decoded embedder surface. */
+            bmp = js_web_imagebitmap_surface(img, NULL, NULL);
         } else {
             bmp = img->value;
         }
@@ -4025,6 +4042,9 @@ static var_t* js_el_getContext(vm_t* vm, var_t* env, void* data) {
         id = idbuf;
     }
     void* canvas = st->cb.canvas_create(st->ctx, id, w, h);
+    if(getenv("EWEB_CTXDBG") != NULL)
+        fprintf(stderr, "[ctxdbg] create type='%s' id='%s' el=%p canvas=%p\n",
+                type ? type : "(null)", id, el, canvas);
     if(id != idbuf && id != NULL) mario_free((void*)id);
     if(canvas == NULL) return var_new_null(vm);
 
@@ -4033,10 +4053,35 @@ static var_t* js_el_getContext(vm_t* vm, var_t* env, void* data) {
      * genuinely rasterised pixels. `t` is the <canvas> Element var (gl.canvas). */
     if(webgl) {
         if(st->cb.set_pixel == NULL) return var_new_null(vm);
-        return js_webgl_create_context(vm, w, h, st->ctx, canvas,
+        int cache_on = (getenv("EWEB_GLCACHE") == NULL);
+        /* Spec exclusivity: a canvas already locked to 2d yields null. */
+        for(int i = 0; cache_on && i < st->ctxs_n; ++i)
+            if(st->ctxs[i] != NULL && st->ctxs[i]->canvas == canvas) {
+                if(getenv("EWEB_CTXDBG") != NULL)
+                    fprintf(stderr, "[ctxdbg] webgl BLOCKED by 2d canvas=%p el=%p\n", canvas, el);
+                return var_new_null(vm);
+            }
+        /* Same id again -> the SAME context object (cached per handle). */
+        for(int i = 0; cache_on && i < st->gl_n; ++i)
+            if(st->gl_cv[i] == canvas && st->gl_var[i] != NULL)
+                return var_ref(st->gl_var[i]);
+        var_t* gobj = js_webgl_create_context(vm, w, h, st->ctx, canvas,
                                        (webgl_set_pixel_fn)st->cb.set_pixel, t, &st->cb);
+        if(cache_on && gobj != NULL && gobj->type != V_NULL) {
+            st->gl_cv = (void**)cv_grow(st->gl_cv, &st->gl_cap, st->gl_n + 1, sizeof(void*));
+            st->gl_var = (var_t**)cv_grow(st->gl_var, &st->gl_vcap, st->gl_n + 1, sizeof(var_t*));
+            if(st->gl_n + 1 <= st->gl_cap && st->gl_n + 1 <= st->gl_vcap) {
+                st->gl_cv[st->gl_n] = canvas;
+                st->gl_var[st->gl_n] = var_ref(gobj);
+                st->gl_n++;
+            }
+        }
+        return gobj;
     }
 
+    /* Spec exclusivity: a canvas already locked to webgl yields null for 2d. */
+    for(int i = 0; getenv("EWEB_GLCACHE") == NULL && i < st->gl_n; ++i)
+        if(st->gl_cv[i] == canvas) return var_new_null(vm);
     js_canvas_ctx* cv = ctx_for_canvas(st, canvas, w, h);
     if(cv == NULL) return var_new_null(vm);
     /* Keep the cached dims in sync if the markup changed. */
@@ -4060,6 +4105,53 @@ static var_t* js_el_get_height(vm_t* vm, var_t* env, void* data) {
     var_t* t = get_obj(env, THIS);
     void* el = (t != NULL) ? t->value : NULL;
     return var_new_int(vm, el_int_attr(st, el, "height", 150));
+}
+
+/* canvas.width/height setters: reflect into the markup AND resize the live
+ * backing store plus every context bound to it (2d registry dims, WebGL
+ * framebuffer). Without the resize the embedder surface keeps the dims it
+ * had at getContext time (the 300x150 default when the page sizes its canvas
+ * afterwards), so a renderer that assigns canvas.width after getContext -
+ * amap's map canvas - draws into a clipped stub and composites nothing. */
+static void el_set_dim(vm_t* vm, var_t* env, void* data, const char* name) {
+    js_canvas_state* st = state_any(vm, data);
+    var_t* t = get_obj(env, THIS);
+    void* el = (t != NULL) ? t->value : NULL;
+    if(st == NULL || el == NULL) return;
+    int v = js_arg_int(env, 0);
+    if(v < 0) v = 0;
+    if(v > 16384) v = 16384;   /* software rasterizer sanity cap */
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d", v);
+    if(st->cb.el_set_attr != NULL) st->cb.el_set_attr(st->ctx, el, name, buf);
+    /* Resize through the SAME key getContext synthesizes (id, else @cv<el>)
+     * so canvas_create lands on the existing backing store and resizes it. */
+    int w = el_int_attr(st, el, "width", 300);
+    int h = el_int_attr(st, el, "height", 150);
+    char idbuf[48];
+    const char* id = NULL;
+    if(st->cb.el_get_attr != NULL) id = st->cb.el_get_attr(st->ctx, el, "id");
+    if(id == NULL || id[0] == 0) {
+        snprintf(idbuf, sizeof(idbuf), "@cv%p", el);
+        if(id != NULL) mario_free((void*)id);
+        id = idbuf;
+    }
+    void* canvas = (st->cb.canvas_create != NULL) ? st->cb.canvas_create(st->ctx, id, w, h) : NULL;
+    if(id != idbuf && id != NULL) mario_free((void*)id);
+    if(canvas == NULL) return;
+    for(int i = 0; i < st->ctxs_n; ++i) {
+        js_canvas_ctx* cv = st->ctxs[i];
+        if(cv != NULL && cv->canvas == canvas) { cv->canvas_w = w; cv->canvas_h = h; }
+    }
+    js_webgl_resize_canvas(canvas, w, h);
+}
+static var_t* js_el_set_width(vm_t* vm, var_t* env, void* data) {
+    el_set_dim(vm, env, data, "width");
+    return NULL;
+}
+static var_t* js_el_set_height(vm_t* vm, var_t* env, void* data) {
+    el_set_dim(vm, env, data, "height");
+    return NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -4242,8 +4334,8 @@ bool js_register_canvas_natives(vm_t* vm, void* ctx, const js_canvas_callbacks_t
         tag_class(vm, el_cls, CLS_ELEMENT);
         vm_reg_native(vm, el_cls, "getContext(type)", js_el_getContext, bridge);
         vm_reg_native(vm, el_cls, "toDataURL(type, quality)", js_el_toDataURL, bridge);
-        reg_accessor(vm, el_cls, "width",  js_el_get_width,  NULL);
-        reg_accessor(vm, el_cls, "height", js_el_get_height, NULL);
+        reg_accessor(vm, el_cls, "width",  js_el_get_width,  js_el_set_width);
+        reg_accessor(vm, el_cls, "height", js_el_get_height, js_el_set_height);
     }
 
     return true;

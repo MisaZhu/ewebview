@@ -138,7 +138,10 @@ typedef struct js_web_callbacks {
      * `body` may be NULL. On success fills *status with the HTTP status and
      * returns true with *out_body set to a mario_malloc'd NUL-terminated
      * response body and *out_headers to a mario_malloc'd "\r\n"-joined
-     * response header block (either may be NULL). Return false for a network
+     * response header block (either may be NULL). *out_body_len (when
+     * non-NULL) receives the body's byte length INCLUDING embedded NULs -
+     * binary responses (XHR responseType "arraybuffer", pbf tiles) are
+     * truncated by strlen alone. Return false for a network
      * error, which makes XHR report readyState 4 / status 0 exactly like a
      * browser does for a failed request.
      *
@@ -146,7 +149,8 @@ typedef struct js_web_callbacks {
      * that probe for it do not throw. */
     bool  (*http_request)(void* ctx, const char* method, const char* url,
                           const char* headers, const char* body,
-                          int* status, char** out_body, char** out_headers);
+                          int* status, char** out_body, char** out_headers,
+                          int* out_body_len);
 
     /* ---- asynchronous HTTP (fetch off-thread) ----
      * Same signature and semantics as http_request, but MAY be called from a
@@ -157,7 +161,8 @@ typedef struct js_web_callbacks {
      * NULL => fetch falls back to the synchronous http_request path. */
     bool  (*http_request_worker)(void* ctx, const char* method, const char* url,
                                  const char* headers, const char* body,
-                                 int* status, char** out_body, char** out_headers);
+                                 int* status, char** out_body, char** out_headers,
+                                 int* out_body_len);
 
     /* ---- display density ----
      * Device pixels per CSS pixel (window.devicePixelRatio and the
@@ -167,6 +172,25 @@ typedef struct js_web_callbacks {
      * <img srcset> selection. NULL reports 1.0. Appended last so embedders
      * that memset the table keep working unchanged. */
     float (*get_dpr)(void* ctx);
+
+    /* ---- encoded-image decode (createImageBitmap) ----
+     * Decode an encoded image (PNG/JPEG/WebP/...) byte blob into an embedder
+     * surface (0xAARRGGBB). flip_y != 0 mirrors the rows vertically
+     * (ImageBitmapOptions.imageOrientation == "flipY"). Returns NULL when the
+     * bytes are not a decodable image; *w/*h receive the pixel dims.
+     * The returned surface is owned by the embedder and must be released
+     * through image_free. NULL hook => createImageBitmap rejects. */
+    void* (*image_decode)(void* ctx, const uint8_t* data, int size, int flip_y,
+                          int* w, int* h);
+    void  (*image_free)(void* ctx, void* bitmap);
+
+    /* ---- element image source (createImageBitmap(img)) ----
+     * Resolve an <img> Element handle to its already-decoded embedder surface
+     * and read that surface's pixel dims. The surface stays owned by the
+     * embedder (image_free must NOT be called on it). NULL hooks => an
+     * HTMLImageElement source rejects like any unsupported source. */
+    void* (*bitmap_from_element)(void* ctx, void* el);
+    void  (*bitmap_dims)(void* ctx, void* bitmap, int* w, int* h);
 } js_web_callbacks_t;
 
 /* Zero a callback struct. Handy for embedders that only fill a few hooks. */
@@ -214,6 +238,16 @@ void js_web_storage_restore(vm_t* vm, bool session, const char* blob);
 
 /* The Storage instance for `session` (JS null when the bridge is missing). */
 var_t* js_web_storage(vm_t* vm, bool session);
+
+/* Decoded embedder surface of an ImageBitmap instance (NULL for any other
+ * var or a closed bitmap); *w/*h receive the pixel dims. Used by the GL
+ * texImage2D and 2D drawImage source resolvers. */
+void* js_web_imagebitmap_surface(var_t* v, int* w, int* h);
+
+/* 1 if the ImageBitmap surface was pre-flipped at decode (imageOrientation:
+ * flipY); the GL upload path XORs this with UNPACK_FLIP_Y_WEBGL to avoid a
+ * double vertical flip. 0 for any other var. */
+int js_web_imagebitmap_flipped(var_t* v);
 
 #ifdef __cplusplus
 }

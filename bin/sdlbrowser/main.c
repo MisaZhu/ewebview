@@ -1379,6 +1379,13 @@ static void browser_apply_scale(browser_t* b) {
  * it is genuinely re-rendered to fit. Also recreates the frame texture at the
  * new device-pixel size. fb_w/fb_h are the fallback if the query fails. */
 static void browser_set_size(browser_t* b, int fb_w, int fb_h) {
+    /* Debounce: macOS delivers SIZE_CHANGED / DISPLAY_CHANGED on focus/expose
+     * and DPI negotiation even when the drawable is unchanged. Re-applying the
+     * viewport + recycling the frame texture on every such event restarts the
+     * page's canvas/WebGL init each tick (map never gets past its first draw).
+     * Skip when the derived logical/device geometry and scale are identical. */
+    int pvw = b->view_w, pvh = b->view_h, ptw = b->tex_w, pth = b->tex_h;
+    float pscale = b->ui_scale;
     browser_apply_scale(b);
     if(b->win_w <= 0) b->win_w = fb_w;
     if(b->win_h <= 0) b->win_h = fb_h;
@@ -1402,6 +1409,9 @@ static void browser_set_size(browser_t* b, int fb_w, int fb_h) {
      * and below the viewport so scroll-shift blits never expose a gap.  The
      * texture must match the full surface height. */
     b->tex_h = (int)lroundf((float)(vh + 2 * EWEB_FRAME_OVERSCAN) * b->ui_scale);
+    if(!b->pool_flush && vw == pvw && vh == pvh &&
+       b->tex_w == ptw && b->tex_h == pth && b->ui_scale == pscale)
+        return;   /* unchanged geometry: no viewport/texture churn */
     if(b->view) {
         if(b->pool_flush) {
             /* dpr changed (window moved between displays): pooled frames still
@@ -1955,6 +1965,18 @@ static void browser_save_frame_bmp(browser_t* b, const char* path) {
     if(!b->frame || !b->port.gfx.surface_native) return;
     SDL_Surface* surf = (SDL_Surface*)b->port.gfx.surface_native(b->port.gfx.ud, b->frame);
     if(!surf) return;
+    if(SDL_getenv("EWEB_GLDBG") != NULL) {
+        int os0 = (int)lroundf((float)EWEB_FRAME_OVERSCAN * b->ui_scale);
+        int vh0 = (int)lroundf((float)b->view_h * b->ui_scale);
+        fprintf(stderr, "[shotdbg] surf=%dx%d os=%d vp=%d frame=%p\n",
+                surf->w, surf->h, os0, vh0, (void*)b->frame);
+        uint32_t* px = (uint32_t*)surf->pixels; int pit = surf->pitch / 4;
+        int cx = surf->w / 2, cy = os0 + vh0 / 2;
+        fprintf(stderr, "[shotdbg] c=%08x", px[(size_t)cy * pit + cx]);
+        for(int k = 1; k <= 4; ++k)
+            fprintf(stderr, " q%d=%08x", k, px[(size_t)(cy - 200 * k) * pit + cx + 300 * k]);
+        fprintf(stderr, "\n");
+    }
     /* The frame surface carries EWEB_FRAME_OVERSCAN extra rows above and
      * below the viewport. Crop to the viewport portion so the saved BMP
      * matches the logical page size (regression baselines, CI diffs). */

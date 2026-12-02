@@ -94791,6 +94791,17 @@ static int private_BearHttps_sock_read(void *ctx, unsigned char *buf, size_t len
         ssize_t read_len;
 
         read_len = Universal_recv(*(int*)ctx, buf, len,0);
+        if(getenv("TINYHTTP_DBG") != NULL){
+            fprintf(stderr, "[tinydbg] sock read want=%zu got=%ld errno=%d\n",
+                    len, (long)read_len, read_len < 0 ? errno : 0);
+            if(read_len > 0){
+                long tail = read_len > 24 ? 24 : read_len;
+                fprintf(stderr, "[tinydbg] sock tail:");
+                for(long k = read_len - tail; k < read_len; k++)
+                    fprintf(stderr, " %02x", buf[k]);
+                fprintf(stderr, "\n");
+            }
+        }
         if (read_len <= 0) {
             if (read_len < 0 && errno == EINTR) {
                 continue;
@@ -95693,12 +95704,20 @@ const unsigned char *BearHttpsResponse_read_body(BearHttpsResponse *self) {
 
 int BearHttpsResponse_read_body_chunck_http1(BearHttpsResponse *self,unsigned char *buffer,long size){
     long remaning_to_read = size;
+    int tinydbg = getenv("TINYHTTP_DBG") != NULL;
+    if(tinydbg)
+        fprintf(stderr, "[tinydbg] http1 enter size=%ld extra=%ld readded=%ld mode=%d state=%d\n",
+                size, self->extra_body_remaning_to_send, self->body_readded_size,
+                (int)self->body_read_mode, (int)self->http1_state);
     while (true){
         if(self->http1_state == PRIVATE_BEARHTTPS_COLLECTING_NUMBER){
             char number_buffer[10] = {0};
             bool number_buffer_filled = false;
             for(int i =0; i < 10;i++){
                 long header_read = BearHttpsResponse_read_body_chunck_raw(self, (unsigned char*)number_buffer + i, 1);
+                if(tinydbg)
+                    fprintf(stderr, "[tinydbg] num i=%d read=%ld byte=%02x\n",
+                            i, header_read, (unsigned)number_buffer[i]);
                 if(number_buffer[i] == '\r' && i > 0){
                     number_buffer[i] = 0;
                     self->http1_reaming_to_read = strtol((const char*)number_buffer, NULL, 16);
@@ -95787,7 +95806,21 @@ int BearHttpsResponse_read_body_chunck_raw(BearHttpsResponse *self,unsigned char
         total_prev_sended+=1;
     }
 
+    /* The replayed header-buffered bytes already satisfied the whole request
+     * (common for the tiny CRLF "trash" reads between chunks). Do NOT issue a
+     * zero-length recv: br_sslio_read(len=0) returns 0, which the EOF check
+     * below misreads as a truncated body and poisons the response with an
+     * error -- every later read then short-circuits to -1 and the chunked
+     * terminator is never fetched (amap getCip: 200 chunked small JSON ->
+     * "invalid http response" -> XHR Network Error). */
+    if(total_prev_sended >= size){
+        return total_prev_sended;
+    }
+
     long readded = private_BearHttpsResponse_recv(self,buffer+total_prev_sended,size-total_prev_sended);
+    if(getenv("TINYHTTP_DBG") != NULL)
+        fprintf(stderr, "[tinydbg] raw recv size=%ld prev=%ld readded=%ld extra=%ld\n",
+                size, total_prev_sended, readded, self->extra_body_remaning_to_send);
     if(readded == 0 && self->body_read_mode != PRIVATE_BEARSSL_BY_READ_ERROR &&
             !(self->body_read_mode == PRIVATE_BEARSSL_BY_CONTENT_LENGTH &&
               self->extra_body_remaning_to_send == 0 &&
@@ -96062,10 +96095,20 @@ int private_BearHttpsResponse_write(BearHttpsResponse *self,unsigned char *bufer
 int private_BearHttpsResponse_recv(BearHttpsResponse *self,unsigned char *buffer,long size){
    
     if(BearHttpsResponse_error(self)){
+        if(getenv("TINYHTTP_DBG") != NULL)
+            fprintf(stderr, "[tinydbg] recv SHORT-CIRCUIT size=%ld err=%s\n",
+                    size, self->error_msg);
         return -1;
     }
     if(self->is_https){
-      return br_sslio_read(&self->ssl_io, buffer, size);
+      int r = br_sslio_read(&self->ssl_io, buffer, size);
+      if(r < 0 && getenv("TINYHTTP_DBG") != NULL)
+          fprintf(stderr, "[tinydbg] sslio_read FAIL size=%ld state=0x%x err=%d iomode=%d shutdown_recv=%d\n",
+                  size, br_ssl_engine_current_state(&self->ssl_client.eng),
+                  br_ssl_engine_last_error(&self->ssl_client.eng),
+                  (int)self->ssl_client.eng.iomode,
+                  (int)self->ssl_client.eng.shutdown_recv);
+      return r;
     }
     return Universal_recv(self->connection_file_descriptor, buffer, size,0);
 
@@ -96858,6 +96901,9 @@ bool BearHttpsResponse_error(BearHttpsResponse*self){
 }
 
 void BearHttpsResponse_set_error(BearHttpsResponse*self,const char *msg,int error_code){
+    if(getenv("TINYHTTP_DBG") != NULL)
+        fprintf(stderr, "[tinydbg] SET_ERROR code=%d msg=%s (prev=%s)\n",
+                error_code, msg, self->error_msg ? self->error_msg : "-");
     self->error_msg = private_BearsslHttps_strdup(msg);
     self->error_code = error_code;
 }

@@ -1973,6 +1973,28 @@ static bool compile_function(JC *c) {
                 bool leaf = true;
                 for (uint32_t q = pc + 1; q < in->end_idx; q++)
                     if (code->v[q].opcode == EA_OP_LOOP) { leaf = false; break; }
+                // a body touching more locals than cache slots thrashes the
+                // pinned want set: evictions/reloads at interior joins lose
+                // loop-carried values (observed: a never-written local's frame
+                // slot clobbered, early loop exit).  Only warm bodies whose
+                // whole local set fits the slots.
+                if (leaf) {
+                    uint32_t seen[EA_CACHE_SLOTS];
+                    uint32_t nseen = 0;
+                    for (uint32_t q = pc + 1; q < in->end_idx && leaf; q++) {
+                        uint32_t oq = code->v[q].opcode;
+                        if (oq != EA_OP_LOCAL_GET && oq != EA_OP_LOCAL_SET &&
+                            oq != EA_OP_LOCAL_TEE) continue;
+                        uint32_t iq = code->v[q].imm.u32;
+                        if (iq >= c->n_locals || c->f->locals[iq] == VT_V128) continue;
+                        bool have = false;
+                        for (uint32_t j = 0; j < nseen; j++) have |= seen[j] == iq;
+                        if (!have) {
+                            if (nseen == EA_CACHE_SLOTS) { leaf = false; break; }
+                            seen[nseen++] = iq;
+                        }
+                    }
+                }
                 if (leaf) {
                     if (getenv("EA_WDBG")) fprintf(stderr, "[L] f%u loop pc=%u head=%u end=%u nloc=%u\n", c->fn_idx, pc, pc + 1, in->end_idx, c->n_locals);
                     c->wl_pass = 1;

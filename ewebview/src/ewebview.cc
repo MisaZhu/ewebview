@@ -1740,6 +1740,14 @@ void EWebEngine::engineLoop()
      *  10. park on m_cmdCond when idle.
      * It NEVER touches the embedder's window. */
     while(!m_engineStop) {
+        /* TEMP DIAG (EWEB_STEPDBG): per-step wall time so a ~25 s loop stall
+         * can be attributed to the exact step that blocks. */
+        static int s_stepdbg = -1;
+        if(s_stepdbg < 0) s_stepdbg = (getenv("EWEB_STEPDBG") != nullptr) ? 1 : 0;
+        uint64_t step_t0 = s_stepdbg ? ticMs() : 0;
+#define STEPCHK(n) do { if(s_stepdbg) { uint64_t d = ticMs() - step_t0; \
+            if(d >= 200) fprintf(stderr, "[stepdbg] step %s took %llu ms\n", n, (unsigned long long)d); \
+            step_t0 = ticMs(); } } while(0)
         /* 1. commands. Drain the whole queue so a burst (resize + input +
          * stop) is handled in order before any rendering.
          * engineHandleCommand returns false only for ECMD_SHUTDOWN. */
@@ -1760,6 +1768,7 @@ void EWebEngine::engineLoop()
         }
         if(shutdown)
             break;
+        STEPCHK("1cmd");
 
         /* 2. deferred deletions parked by the last BUILD_SWAP_DOC (freeing
          * them inside the swap would re-enter the container while it is still
@@ -1773,6 +1782,7 @@ void EWebEngine::engineLoop()
         while(more && !m_buildAbort) {
             more = processResults();
         }
+        STEPCHK("3results");
 
         /* TEMP DIAGNOSTIC (taobao CNA): build-state heartbeat. A wedged
          * post-swap script queue (advanceBuildStep still pumping but
@@ -1809,6 +1819,7 @@ void EWebEngine::engineLoop()
         /* 4. style/layout for both the build and the visible doc. */
         if(applyPendingLayoutUpdates())
             markContentDirty();
+        STEPCHK("4layout");
 
         /* 5. build state machine (one phase step per iteration).
          * m_deferBuildStep skips a step right after a result drove the build,
@@ -1865,6 +1876,7 @@ void EWebEngine::engineLoop()
             decideCsrNotice();
         }
 
+        STEPCHK("5build");
         /* 6. a navigation/scroll a script or an anchor click asked for. Runs
          * after the build step so a location.href set during a post-swap
          * script is honoured once that step unwinds. */
@@ -1902,6 +1914,7 @@ void EWebEngine::engineLoop()
             jsRanThisTick = true;
         }
 
+        STEPCHK("7timers");
         /* 7b. Async fetch settlement: drain completed worker-thread HTTP jobs
          * and settle their promises on the VM thread. A settlement may trigger
          * React state updates that dirty the DOM, so mark content. */
@@ -1910,6 +1923,7 @@ void EWebEngine::engineLoop()
             jsRanThisTick = true;
         }
 
+        STEPCHK("7bfetch");
         /* 7c. Custom-element insertion reactions. React's post-deferred-data
          * fill commit (driven by the timers/fetch above) appends <relative-time>
          * and other catalyst elements long after customElements.define() ran its
@@ -1967,6 +1981,7 @@ void EWebEngine::engineLoop()
             m_animActive = false;
         }
 
+        STEPCHK("8anim");
         /* 9. render the viewport if the page changed or the scroll offset
          * moved away from what the cache holds. engineRenderFrame is a no-op
          * while a previous frame still awaits adoption (back-pressure).
@@ -2029,6 +2044,18 @@ void EWebEngine::engineLoop()
             if(gap > 250) gap = 250;
             bool renderDue = (nowMs - s_lastRenderAt) >= gap ||
                              nowMs < m_inputPaintUntil;
+            if(getenv("EWEB_GLDBG") != nullptr) {
+                static uint64_t s_dbgAt = 0;
+                if(nowMs - s_dbgAt >= 1000) {
+                    s_dbgAt = nowMs;
+                    pthread_mutex_lock(&m_uiMutex);
+                    bool pend = (m_pendingFrame != nullptr);
+                    pthread_mutex_unlock(&m_uiMutex);
+                    fprintf(stderr, "[glpaint] due=%d defer=%d dirty=%d cache=%d pend=%d gap=%llu\n",
+                            renderDue ? 1 : 0, deferPaint ? 1 : 0, m_contentDirty ? 1 : 0,
+                            m_cacheValid ? 1 : 0, pend ? 1 : 0, (unsigned long long)gap);
+                }
+            }
             if(m_doc && renderDue && (!m_cacheValid || scrollMoved ||
                          (m_contentDirty && !deferPaint))) {
                 uint64_t r0 = ticMs();
@@ -2038,6 +2065,8 @@ void EWebEngine::engineLoop()
             }
         }
 
+        STEPCHK("9render");
+#undef STEPCHK
         /* 10. park when there is nothing to do, so an idle page costs no CPU.
          * The wait is ALWAYS bounded (timed) as a lost-wakeup safety net; the
          * timeout is chosen by state, and postCommand()/pushResult()/
@@ -3782,6 +3811,8 @@ void EWebEngine::cleanupBuildResources()
     m_jsScriptDone.clear();
     m_jsScriptRan.clear();
     m_jsScriptEls.clear();
+    m_jsScriptComboBase.clear();
+    m_jsScriptComboEnd.clear();
     /* The dynamic <link>/<img> waiters are element handles of the page being
      * left, parked for a VM that resetJsVm() just closed. Left behind, a late
      * same-url result (an in-flight fetch of the old page, or the next visit
@@ -3789,6 +3820,7 @@ void EWebEngine::cleanupBuildResources()
      * document was freed: heap-use-after-free in jsElIsLive. */
     m_jsLinkEls.clear();
     m_jsImgEls.clear();
+    m_jsIframeLoadEls.clear();
     m_jsHasInlineHandlers = false;
     m_jsCurScriptEl = nullptr;
     m_jsCurScriptElUrl.clear();
@@ -3813,6 +3845,7 @@ void EWebEngine::cleanupBuildResources()
     m_jsCurScriptSrc = nullptr;
     m_jsRunawaySrcs.clear();
     m_jsAbortCount = 0;
+    m_jsSpinCuts = 0;
     m_jsSkeletonProbeAt = 0;   /* new document: re-probe the skeleton state */
     m_jsSkeletonProbeVal = false;
     m_jsSkeletonAnyProbeAt = 0;
@@ -5189,6 +5222,9 @@ bool EWebEngine::loadHtmlContent(const std::string& content)
     m_jsScriptDone.clear();
     m_jsScriptRan.clear();
     m_jsScriptEls.clear();
+    m_jsScriptComboBase.clear();
+    m_jsScriptComboEnd.clear();
+    m_jsIframeLoadEls.clear();
     m_jsHasInlineHandlers = false;
     m_jsOrigHtmlHadNoJs = false;
     m_jsCurScriptEl = nullptr;
@@ -5406,6 +5442,8 @@ bool EWebEngine::loadHtmlContent(const std::string& content)
                                    (i < m_jsScriptAsync.size()) ? m_jsScriptAsync[i] : 0);
             m_jsScriptDone.insert(m_jsScriptDone.begin() + (long)(i + k), 0);
             m_jsScriptRan.insert(m_jsScriptRan.begin() + (long)(i + k), 0);
+            m_jsScriptComboBase.insert(m_jsScriptComboBase.begin() + (long)(i + k), -1);
+            m_jsScriptComboEnd.insert(m_jsScriptComboEnd.begin() + (long)(i + k), -1);
         }
         i += parts.size() - 1;
         for(size_t k = 0; k < parts.size(); ++k) {
@@ -5420,6 +5458,8 @@ bool EWebEngine::loadHtmlContent(const std::string& content)
      * index-aligned so later dynamically inserted scripts receive load/error
      * on the element that actually owns their queue slot. */
     m_jsScriptEls.assign(m_jsScripts.size(), nullptr);
+    m_jsScriptComboBase.assign(m_jsScripts.size(), -1);
+    m_jsScriptComboEnd.assign(m_jsScripts.size(), -1);
 
     setBuildStatus("preparing document", 5);
     EWEB_LOG("[ewebview] build queued: content_size=%d client=%dx%d\n",
@@ -6338,10 +6378,8 @@ void EWebEngine::drawPageToCacheLocked(int stripY, int stripH)
         }
     }
     m_doc->draw((litehtml::uint_ptr)cache, drawOfsX, drawOfsY, &pos);
-    /* Blit any <canvas> backing stores over the laid-out page, using the same
-     * offset as m_doc->draw so canvases track scroll; the clip confines them
-     * to the strip. litehtml itself draws nothing for <canvas>. */
-    compositeCanvases(cache, drawOfsX, drawOfsY);
+    /* <canvas> backing stores are painted inside m_doc->draw (html_tag::draw
+     * -> container draw_canvas) so they sit below positioned UI overlays. */
     /* The contenteditable caret rides above the laid-out text (viewport
      * coordinates; the overscan shift matches the viewport origin). */
     drawCaret(cache);

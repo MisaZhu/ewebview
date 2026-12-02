@@ -186,6 +186,12 @@ typedef struct js_canvas_callbacks {
      * mario_malloc'd string or NULL. May reuse the DOM bridge's el_get_attr. */
     char* (*el_get_attr)(void* ctx, void* el, const char* name);
 
+    /* Write an attribute on an Element handle. The canvas width/height
+     * setters reflect into the markup through this (same contract as the
+     * DOM bridge's setAttribute callback). May be NULL: the setters then
+     * only resize the backing store without touching the markup. */
+    void (*el_set_attr)(void* ctx, void* el, const char* name, const char* value);
+
     /* ---- Anonymous offscreen bitmaps ----------------------------------
      * Used for ImageData backing stores, CanvasPattern sources, and as the
      * source side of drawImage(otherCanvas). The BRIDGE owns the lifetime:
@@ -298,6 +304,17 @@ typedef struct js_canvas_callbacks {
      * bitmap; the bridge leaves that as a future embedder extension. */
     void (*set_clip)(void* ctx, void* canvas, int x, int y, int w, int h);
     void (*clear_clip)(void* ctx, void* canvas);
+
+    /* ---- Deferred-sync + bulk pixel push (OPTIONAL, may be NULL) --------
+     * The software WebGL context coalesces its framebuffer->canvas flush to
+     * once per painted frame instead of once per draw call. It registers a
+     * sync hook on its canvas via canvas_set_sync; the embedder MUST invoke
+     * that hook (with the registered ud) before ANY read of the canvas
+     * pixels (compositing blit, get_pixel, drawImage source, bitmap_data).
+     * set_pixels pushes a whole row of 0xAARRGGBB pixels in one call (the
+     * flush fast path); NULL falls back to per-pixel set_pixel. */
+    void (*canvas_set_sync)(void* ctx, void* canvas, void (*sync)(void* ud), void* ud);
+    void (*set_pixels)(void* ctx, void* canvas, int x, int y, int w, const uint32_t* argb);
 } js_canvas_callbacks_t;
 
 /* Register the CanvasRenderingContext2D class (plus CanvasGradient,

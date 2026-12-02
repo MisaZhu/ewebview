@@ -2736,6 +2736,35 @@ static void web_set_str(vm_t* vm, var_t* self, const char* name, const char* v) 
     var_add(self, name, var_new_str(vm, (v != NULL) ? v : ""));
 }
 
+/* Defined with the crypto/Buffer machinery further down; the XHR completion
+ * paths need it to hand binary responses back as real ArrayBuffers. */
+static var_t* web_arraybuffer(vm_t* vm, const uint8_t* bytes, uint32_t len);
+
+/* XHR `response` per responseType: "arraybuffer" must hand back the raw
+ * bytes (amap's pbf tile loader does `new Uint8Array(xhr.response)`); a
+ * stringified/NUL-truncated body fails the protobuf parse and every tile
+ * stays LOADING forever, leaving the map canvas blank. Other types keep
+ * the historical text behaviour. */
+static void xhr_set_response(vm_t* vm, var_t* self, const char* body, int body_len) {
+    /* responseType may sit in either place: the accessor's hidden backing
+     * key ("@@responseType", written by native_xhr_attr_set) or a plain own
+     * member when the VM's assignment path bypasses the prototype setter.
+     * Read both, own member first. */
+    var_t* rt = get_obj(self, "responseType");
+    if(rt == NULL) rt = get_obj(self, "@@responseType");
+    const char* rts = (rt != NULL) ? var_get_str(rt) : NULL;
+    if(rts != NULL && strcmp(rts, "arraybuffer") == 0) {
+        vm->gc.gc_defer++;
+        var_t* ab = web_arraybuffer(vm, (const uint8_t*)(body != NULL ? body : ""),
+                                    (uint32_t)(body_len > 0 ? body_len : 0));
+        if(ab != NULL) var_add(self, "response", ab);
+        else web_set_str(vm, self, "response", "");
+        vm->gc.gc_defer--;
+        return;
+    }
+    web_set_str(vm, self, "response", (body != NULL) ? body : "");
+}
+
 /* ------------------------------------------------------------------ */
 /* XMLHttpRequest                                                     */
 /*                                                                    */
@@ -3175,6 +3204,13 @@ static var_t* native_xhr_open(vm_t* vm, var_t* env, void* data) {
  * walk readyState to DONE, fire onload (or onerror for a network failure),
  * then onloadend. Each readyState transition fires onreadystatechange. */
 static void xhr_fire_completion(vm_t* vm, var_t* self, bool ok) {
+    if(getenv("EWEB_WKDBG") != NULL) {
+        var_t* uv = get_obj(self, XHR_URL);
+        var_t* sv = get_obj(self, "status");
+        fprintf(stderr, "[wkdbg] xhr done ok=%d status=%d url=%.120s\n",
+                ok ? 1 : 0, sv ? var_get_int(sv) : -1,
+                (uv != NULL && var_get_str(uv) != NULL) ? var_get_str(uv) : "?");
+    }
     if(ok) {
         xhr_set_ready(vm, self, 2);
         xhr_set_ready(vm, self, 3);
@@ -3355,6 +3391,7 @@ static var_t* native_xhr_send(vm_t* vm, var_t* env, void* data) {
     int status = 0;
     char* out_body = NULL;
     char* out_hdrs = NULL;
+    int body_len = 0;
     /* No hook at all: report a network failure (status 0), which is what a
      * browser does for an unreachable URL, rather than throwing. */
     if(getenv("MARIO_HTTPDBG") != NULL) {
@@ -3373,7 +3410,7 @@ static var_t* native_xhr_send(vm_t* vm, var_t* env, void* data) {
     bool ok = (st->cb.http_request != NULL) &&
               st->cb.http_request(web_ctx(vm), method, url,
                                   (hdrs->len > 0) ? hdrs->cstr : NULL, bs,
-                                  &status, &out_body, &out_hdrs);
+                                  &status, &out_body, &out_hdrs, &body_len);
     mstr_free(body);
     mstr_free(hdrs);
 
@@ -3382,7 +3419,7 @@ static var_t* native_xhr_send(vm_t* vm, var_t* env, void* data) {
         web_set_int(vm, self, "status", status);
         web_set_str(vm, self, "statusText", "");
         web_set_str(vm, self, "responseText", (out_body != NULL) ? out_body : "");
-        web_set_str(vm, self, "response",     (out_body != NULL) ? out_body : "");
+        xhr_set_response(vm, self, out_body, body_len);
         web_set_str(vm, self, "responseURL", url);
     }
     else {
@@ -3442,6 +3479,7 @@ static var_t* native_xhr_send(vm_t* vm, var_t* env, void* data) {
 #define CLS_HEADERS  "Headers"
 #define RESP_TEXT    "@@text"
 #define RESP_HDR_OBJ "@@headers"
+#define RESP_BODYBUF "@@bodybuf"   /* hidden: full-byte ArrayBuffer of the body */
 
 /* Request/Blob/FormData hidden-member keys (definitions further below;
  * native_fetch above them reads Request bodies off the instance). */
@@ -3450,6 +3488,7 @@ static var_t* native_xhr_send(vm_t* vm, var_t* env, void* data) {
 #define CLS_FORMDATA "FormData"
 #define REQ_BODY     "@@reqbody"    /* hidden: request body text or null */
 #define BLOB_TEXT    "@@blobtext"    /* hidden: blob payload as string */
+#define BLOB_BUF     "@@blobbuf"     /* hidden: binary blob payload ArrayBuffer */
 #define FD_ENTRIES   "@@fdentries"   /* hidden: array of [name, value] */
 
 /* Forward decls: native_fetch uses the header-flattening and URLSearchParams
@@ -3497,7 +3536,7 @@ static var_t* native_headers_has(vm_t* vm, var_t* env, void* data) {
 }
 
 static var_t* response_new(vm_t* vm, int status, const char* url,
-                           const char* body, const char* hdrs) {
+                           const char* body, const char* hdrs, int body_len) {
     var_t* r = new_obj(vm, CLS_RESPONSE, 0);
     if(r == NULL) return var_new_obj_no_proto(vm, NULL, NULL);
     web_set_int(vm, r, "status", status);
@@ -3508,6 +3547,17 @@ static var_t* response_new(vm_t* vm, int status, const char* url,
     web_set_str(vm, r, "type", "basic");
     var_add(r, RESP_TEXT, var_new_str(vm, (body != NULL) ? body : ""));
     var_add(r, RESP_HDR_OBJ, headers_new(vm, hdrs));
+    /* Keep the full byte body (embedded NULs included) for arrayBuffer():
+     * the text copy above truncates binary payloads at the first NUL. */
+    if(body != NULL && body_len > 0) {
+        vm->gc.gc_defer++;
+        var_t* ab = web_arraybuffer(vm, (const uint8_t*)body, (uint32_t)body_len);
+        if(ab != NULL) {
+            node_t* bn = var_add(r, RESP_BODYBUF, ab);
+            if(bn != NULL) { bn->invisable = 1; bn->be_unenumerable = 1; }
+        }
+        vm->gc.gc_defer--;
+    }
     return r;
 }
 
@@ -3520,6 +3570,83 @@ static var_t* native_resp_text(vm_t* vm, var_t* env, void* data) {
     var_t* s = (t != NULL) ? t : var_new_str(vm, "");
     var_t* p = web_promise(vm, "resolve", s);
     return (p != NULL) ? p : s;
+}
+
+/* arrayBuffer(): Promise over a copy of the full byte body. Binary fetch
+ * consumers (pbf/protobuf loaders) need the bytes the text copy lost at the
+ * first NUL; a fresh copy per call matches the spec's "new ArrayBuffer". */
+static var_t* native_resp_arrayBuffer(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    var_t* self = js_this(env);
+    var_t* ab = (self != NULL) ? get_obj(self, RESP_BODYBUF) : NULL;
+    var_t* copy = NULL;
+    if(ab != NULL && var_is_arraybuffer(ab))
+        copy = web_arraybuffer(vm, (const uint8_t*)ab->value, (uint32_t)ab->size);
+    if(copy == NULL) copy = web_arraybuffer(vm, NULL, 0);
+    var_t* p = web_promise(vm, "resolve", copy);
+    return (p != NULL) ? p : copy;
+}
+
+/* Blob instance over raw bytes (binary payloads keep embedded NULs). */
+static var_t* blob_from_bytes(vm_t* vm, const uint8_t* bytes, uint32_t len,
+                              const char* type) {
+    var_t* cls = var_find_own_member_var(vm->root, CLS_BLOB);
+    if(cls == NULL) return NULL;
+    var_t* obj = var_new_obj(vm, var_get_prototype(cls), NULL, NULL);
+    if(obj == NULL) return NULL;
+    vm->gc.gc_defer++;
+    var_t* ab = web_arraybuffer(vm, bytes, len);
+    if(ab != NULL) {
+        node_t* bn = var_add(obj, BLOB_BUF, ab);
+        if(bn != NULL) { bn->invisable = 1; bn->be_unenumerable = 1; }
+    }
+    web_set_int(vm, obj, "size", (int)len);
+    web_set_str(vm, obj, "type", (type != NULL) ? type : "");
+    vm->gc.gc_defer--;
+    return obj;
+}
+
+/* blob(): Promise<Blob> over the full byte body. baidu mapgl's worker fetches
+ * per-tile text atlas PNGs and reads them back through response.blob() before
+ * createImageBitmap; the text copy would NUL-truncate the PNG. */
+static var_t* native_resp_blob(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    var_t* self = js_this(env);
+    var_t* ab = (self != NULL) ? get_obj(self, RESP_BODYBUF) : NULL;
+    const uint8_t* bytes = NULL; uint32_t len = 0;
+    if(ab != NULL && var_is_arraybuffer(ab)) {
+        bytes = (const uint8_t*)ab->value; len = (uint32_t)ab->size;
+    } else {
+        var_t* t = (self != NULL) ? get_obj(self, RESP_TEXT) : NULL;
+        const char* s = (t != NULL) ? var_get_str(t) : NULL;
+        if(s != NULL) { bytes = (const uint8_t*)s; len = (uint32_t)strlen(s); }
+    }
+    mstr_t* ty = mstr_new("");
+    var_t* hdr = (self != NULL) ? get_obj(self, RESP_HDR_OBJ) : NULL;
+    if(hdr != NULL) {
+        var_t* gf = var_find_member_var(hdr, "get");
+        if(gf != NULL && gf->is_func) {
+            vm->gc.gc_defer++;
+            var_t* args = var_new_array(vm);
+            var_array_add(args, var_new_str(vm, "content-type"));
+            var_array_reverse(args);
+            var_t* r = call_m_func(vm, hdr, gf, args);
+            if(r != NULL) {
+                if(var_get_str(r) != NULL) mstr_append(ty, var_get_str(r));
+                var_unref(r);
+            }
+            var_unref(args);
+            vm->gc.gc_defer--;
+        }
+    }
+    var_t* blob = blob_from_bytes(vm, bytes, len, ty->cstr);
+    if(getenv("EWEB_IBDBG") != NULL)
+        fprintf(stderr, "[ibdbg] resp.blob len=%u type=%s blob=%p\n",
+                len, ty->cstr, (void*)blob);
+    mstr_free(ty);
+    if(blob == NULL) blob = var_new_null(vm);
+    var_t* p = web_promise(vm, "resolve", blob);
+    return (p != NULL) ? p : blob;
 }
 
 static var_t* native_resp_json(vm_t* vm, var_t* env, void* data) {
@@ -3583,10 +3710,19 @@ static var_t* native_resp_clone(vm_t* vm, var_t* env, void* data) {
     var_t* sv = get_obj(self, "status");
     var_t* r = response_new(vm, (sv != NULL) ? var_get_int(sv) : 200,
                             (u != NULL) ? var_get_str(u) : "",
-                            (t != NULL) ? var_get_str(t) : "", NULL);
+                            (t != NULL) ? var_get_str(t) : "", NULL, 0);
     if(r != NULL && h != NULL) {
         var_ref(h);   /* var_add adopts one ref; keep the original alive */
         var_add(r, RESP_HDR_OBJ, h);
+    }
+    /* Carry the byte body over so arrayBuffer() works on the clone too. */
+    var_t* bb = get_obj(self, RESP_BODYBUF);
+    if(r != NULL && bb != NULL) {
+        vm->gc.gc_defer++;
+        var_ref(bb);
+        node_t* bn = var_add(r, RESP_BODYBUF, bb);
+        if(bn != NULL) { bn->invisable = 1; bn->be_unenumerable = 1; }
+        vm->gc.gc_defer--;
     }
     return r;
 }
@@ -3640,13 +3776,14 @@ typedef struct fetch_job {
     char*   body;      /* may be NULL */
     void*   ctx;       /* embedder context for the callback */
     bool  (*worker_fn)(void*, const char*, const char*, const char*,
-                       const char*, int*, char**, char**);
+                       const char*, int*, char**, char**, int*);
     /* Result (filled by worker thread) */
     volatile int done;   /* 0=pending, 1=complete */
     bool    ok;
     int     status;
     char*   rbody;       /* mario_malloc'd or NULL */
     char*   rhdrs;       /* mario_malloc'd or NULL */
+    int     body_len;    /* rbody byte length incl. embedded NULs (binary-safe) */
     /* Promise settlement handles (owned refs, VM-thread only) */
     var_t*  resolve;
     var_t*  reject;
@@ -3719,7 +3856,7 @@ static void* fetch_worker_main(void* arg) {
     /* Perform the actual HTTP request off the VM thread. */
     j->ok = j->worker_fn(j->ctx, j->method, j->url,
                          j->headers, j->body,
-                         &j->status, &j->rbody, &j->rhdrs);
+                         &j->status, &j->rbody, &j->rhdrs, &j->body_len);
     /* Mark done and move to the done list. */
     if(FETCHDBG())
         fprintf(stderr, "[fetchdbg] %.1f WORKER-DONE url=%s ok=%d status=%d\n",
@@ -3925,7 +4062,8 @@ static var_t* native_fetch(vm_t* vm, var_t* env, void* data) {
                     /* Perform sync request as fallback */
                     j->ok = st->cb.http_request_worker(j->ctx, j->method, j->url,
                                                        j->headers, j->body,
-                                                       &j->status, &j->rbody, &j->rhdrs);
+                                                       &j->status, &j->rbody, &j->rhdrs,
+                                                       &j->body_len);
                     j->done = 1;
                     /* Put on done list so poll settles it next tick */
                     pthread_mutex_lock(&g_fetch_mtx);
@@ -3947,10 +4085,11 @@ static var_t* native_fetch(vm_t* vm, var_t* env, void* data) {
     }
 
     /* ---- Sync path (fallback or no worker callback) ---- */
+    int sync_body_len = 0;
     bool ok = (st->cb.http_request != NULL) &&
               st->cb.http_request(web_ctx(vm), method, url,
                                   (hdrs->len > 0) ? hdrs->cstr : NULL, bs,
-                                  &status, &out_body, &out_hdrs);
+                                  &status, &out_body, &out_hdrs, &sync_body_len);
     mstr_free(hdrs);
     mstr_free(body);
 
@@ -3958,7 +4097,8 @@ static var_t* native_fetch(vm_t* vm, var_t* env, void* data) {
     if(ok) {
         result = response_new(vm, status, url,
                               (out_body != NULL) ? out_body : "",
-                              (out_hdrs != NULL) ? out_hdrs : "");
+                              (out_hdrs != NULL) ? out_hdrs : "",
+                              sync_body_len);
     }
     mstr_free(us);
     if(out_body != NULL) mario_free(out_body);
@@ -4029,6 +4169,9 @@ void js_web_fetch_purge_vm(vm_t* vm) {
 int js_web_fetch_poll(vm_t* vm) {
     if(vm == NULL) return 0;
 
+    fetch_job_t* xhr_batch = NULL;   /* completed XHR jobs: always drain */
+    int gate_closed = 0;             /* plain fetch settlement held by the gate */
+
     /* First-commit gate. Settling a fetch BEFORE the initial hydration render has
      * committed flips the react-query cache mid-render: client output diverges
      * from SSR (#519) or a setState lands in a live workInProgress and corrupts
@@ -4040,7 +4183,7 @@ int js_web_fetch_poll(vm_t* vm) {
     {
         static uint64_t s_defer_since = 0;
         static uint64_t s_gate_open_at = 0;
-        int have_done, have_xhr = 0;
+        int have_plain = 0;
         /* A/B switch: settle fetches immediately (browser-like) instead of waiting for
          * the first hydration commit. Used to test whether the deferred settlement is
          * what lets React clear suspendedLanes / commit the fallback before the
@@ -4070,37 +4213,74 @@ int js_web_fetch_poll(vm_t* vm) {
             }
         }
         if(s_host_nogate == 1) { g_eweb_first_commit = 1; s_pin_nogate = 1; }
-        pthread_mutex_lock(&g_fetch_mtx);
-        have_done = (g_fetch_done != NULL);
-        for(fetch_job_t* q = g_fetch_done; q != NULL; q = q->next)
-            if(q->xhr_self != NULL) { have_xhr = 1; break; }
-        pthread_mutex_unlock(&g_fetch_mtx);
         uint64_t now = (uint64_t)js_dom_monotonic_ms();
+        /* The hydration gate only governs plain fetch() promise settlement.
+         * Async XHR jobs must drain regardless: amap's tile/style/init XHRs
+         * were parked behind a gate that never opened (no react-query commit
+         * on that page), leaving every request pending and the map gray.
+         * Split the completed XHR jobs off the done list up front so the
+         * defer/grace holds below cannot starve them. */
+        pthread_mutex_lock(&g_fetch_mtx);
+        fetch_job_t** pp = &g_fetch_done;
+        while(*pp != NULL) {
+            fetch_job_t* q = *pp;
+            if(q->xhr_self != NULL) {
+                *pp = q->next;
+                q->next = xhr_batch;
+                xhr_batch = q;
+            } else {
+                /* data: URLs are in-memory payloads (baidu-map's text atlas
+                 * PNG is fetched this way inside the tile worker): no network,
+                 * no react-query cache to flip - the gate only applies to
+                 * real http(s) fetch jobs. */
+                if(q->url == NULL || strncmp(q->url, "data:", 5) != 0)
+                    have_plain = 1;
+                pp = &q->next;
+            }
+        }
+        pthread_mutex_unlock(&g_fetch_mtx);
         /* Async XHR bypasses the hydration gate entirely: it serves Angular
          * CGI chains (wx) whose completion events must land promptly, and the
          * gate's react-query/SSR rationale does not apply to XHR. */
-        if(have_done && !have_xhr && !g_eweb_first_commit) {
+        if(have_plain && !g_eweb_first_commit) {
             if(s_defer_since == 0) s_defer_since = now;
-            if(now - s_defer_since < 60000) return 0;   /* wait for first commit */
+            if(now - s_defer_since < 60000) gate_closed = 1;  /* wait for commit */
         }
-        s_defer_since = 0;
+        if(!gate_closed) s_defer_since = 0;
         /* Post-commit grace period: the gate opens at commitRoot entry, but the
          * suspended boundary's passive effects (observer subscribe, wakeable
          * attach) flush after the commit returns. Settling inside that window
          * flips the query cache mid-flush and yields hydration mismatch #519,
          * so hold settlement a moment longer - still seconds earlier than the
          * old 60 s deadline. */
-        if(g_eweb_first_commit && have_done && !have_xhr && !s_pin_nogate) {
+        if(!gate_closed && g_eweb_first_commit && have_plain && !s_pin_nogate) {
+            static int s_grace_ms = -1;
+            if(s_grace_ms < 0) {
+                const char* ge = getenv("EWEB_FETCH_GRACE_MS");
+                s_grace_ms = ge ? atoi(ge) : 2000;
+                if(s_grace_ms < 0) s_grace_ms = 0;
+            }
             if(s_gate_open_at == 0) s_gate_open_at = now;
-            if(now - s_gate_open_at < 2000) return 0;
+            if(now - s_gate_open_at < (uint64_t)s_grace_ms) gate_closed = 1;
         }
     }
 
-    /* Snapshot the done list under the mutex. */
-    pthread_mutex_lock(&g_fetch_mtx);
-    fetch_job_t* batch = g_fetch_done;
-    g_fetch_done = NULL;
-    pthread_mutex_unlock(&g_fetch_mtx);
+    /* Snapshot the done list under the mutex (only when the gate is open;
+     * while it is closed the plain fetch jobs stay parked for a later poll).
+     * The XHR batch split off above always drains. */
+    fetch_job_t* batch = NULL;
+    if(!gate_closed) {
+        pthread_mutex_lock(&g_fetch_mtx);
+        batch = g_fetch_done;
+        g_fetch_done = NULL;
+        pthread_mutex_unlock(&g_fetch_mtx);
+    }
+    if(xhr_batch != NULL) {
+        fetch_job_t* tail = xhr_batch;
+        while(tail->next != NULL) tail = tail->next;
+        tail->next = batch;
+        batch = xhr_batch;
+    }
 
     int settled = 0;
     while(batch != NULL) {
@@ -4121,7 +4301,7 @@ int js_web_fetch_poll(vm_t* vm) {
                     web_set_int(vm, self, "status", j->status);
                     web_set_str(vm, self, "statusText", "");
                     web_set_str(vm, self, "responseText", (j->rbody != NULL) ? j->rbody : "");
-                    web_set_str(vm, self, "response",     (j->rbody != NULL) ? j->rbody : "");
+                    xhr_set_response(vm, self, j->rbody, j->body_len);
                     web_set_str(vm, self, "responseURL", j->url);
                 } else {
                     web_set_str(vm, self, XHR_RESP_HDRS, "");
@@ -4160,7 +4340,8 @@ int js_web_fetch_poll(vm_t* vm) {
             /* Build the Response object on the VM thread. */
             var_t* resp = response_new(vm, j->status, j->url,
                                        (j->rbody != NULL) ? j->rbody : "",
-                                       (j->rhdrs != NULL) ? j->rhdrs : "");
+                                       (j->rhdrs != NULL) ? j->rhdrs : "",
+                                       j->body_len);
             /* Settle: call resolve(response) */
             var_t* args = var_new_array(vm);
             var_array_add(args, resp);
@@ -4419,6 +4600,8 @@ static var_t* native_blob_ctor(vm_t* vm, var_t* env, void* data) {
     var_t* self = js_this(env);
     if(self == NULL) return NULL;
     mstr_t* txt = mstr_new("");
+    mstr_t* bin = mstr_new("");
+    int has_bin = 0;
     var_t* parts = js_arg(env, 0);
     if(parts != NULL && parts->type == V_OBJECT && parts->is_array) {
         int n = (int)var_array_size(parts);
@@ -4427,20 +4610,53 @@ static var_t* native_blob_ctor(vm_t* vm, var_t* env, void* data) {
             if(nd == NULL || nd->var == NULL) continue;
             if(web_has_hidden(nd->var, BLOB_TEXT)) {
                 var_t* t = get_obj(nd->var, BLOB_TEXT);
-                if(t != NULL && var_get_str(t) != NULL) mstr_append(txt, var_get_str(t));
+                if(t != NULL && var_get_str(t) != NULL) {
+                    mstr_append(txt, var_get_str(t));
+                    mstr_append(bin, var_get_str(t));
+                }
+            }
+            else if(web_has_hidden(nd->var, BLOB_BUF)) {
+                var_t* ab = get_obj(nd->var, BLOB_BUF);
+                if(ab != NULL && var_is_arraybuffer(ab)) {
+                    mstr_append_n(bin, (const char*)ab->value, (uint32_t)ab->size);
+                    has_bin = 1;
+                }
+            }
+            else if(var_is_arraybuffer(nd->var)) {
+                mstr_append_n(bin, (const char*)nd->var->value, (uint32_t)nd->var->size);
+                has_bin = 1;
+            }
+            else if(var_is_typedarray(nd->var) || var_is_dataview(nd->var)) {
+                /* BlobPart includes ArrayBufferView: amap's icon loader does
+                 * new Blob([new Uint8Array(pngBytes)]). Without this the view
+                 * fell into the string coercion below ("[object Uint8Array]"),
+                 * the PNG decode failed and every map icon stayed LOADING. */
+                var_t* buf = var_find_member_var(nd->var, "buffer");
+                var_t* offv = var_find_member_var(nd->var, "byteOffset");
+                var_t* blv = var_find_member_var(nd->var, "byteLength");
+                int64_t off = (offv != NULL) ? var_get_int64(offv) : 0;
+                int64_t bl = (blv != NULL) ? var_get_int64(blv) : 0;
+                if(buf != NULL && buf->value != NULL && off >= 0 && bl > 0 &&
+                   (uint64_t)(off + bl) <= (uint64_t)buf->size) {
+                    mstr_append_n(bin, (const char*)buf->value + off, (uint32_t)bl);
+                    has_bin = 1;
+                }
             }
             else if(nd->var->type == V_STRING) {
                 mstr_append(txt, var_get_str(nd->var));
+                mstr_append(bin, var_get_str(nd->var));
             }
             else {
                 mstr_t* tmp = mstr_new("");
                 mstr_append(txt, js_cstr(nd->var, tmp));
+                mstr_append(bin, tmp->cstr);
                 mstr_free(tmp);
             }
         }
     }
     else if(parts != NULL && parts->type == V_STRING) {
         mstr_append(txt, var_get_str(parts));
+        mstr_append(bin, var_get_str(parts));
     }
     const char* type = "";
     var_t* opts = js_arg(env, 1);
@@ -4448,10 +4664,23 @@ static var_t* native_blob_ctor(vm_t* vm, var_t* env, void* data) {
         var_t* t = get_obj(opts, "type");
         if(t != NULL && var_get_str(t) != NULL) type = var_get_str(t);
     }
-    web_hide(var_add(self, BLOB_TEXT, var_new_str(vm, txt->cstr)));
-    web_set_int(vm, self, "size", (int)txt->len);
+    vm->gc.gc_defer++;
+    if(has_bin) {
+        /* Binary payload: keep the bytes (embedded NULs included). */
+        var_t* ab = web_arraybuffer(vm, (const uint8_t*)bin->cstr, (uint32_t)bin->len);
+        if(ab != NULL) {
+            node_t* bn = var_add(self, BLOB_BUF, ab);
+            if(bn != NULL) { bn->invisable = 1; bn->be_unenumerable = 1; }
+        }
+        web_set_int(vm, self, "size", (int)bin->len);
+    } else {
+        web_hide(var_add(self, BLOB_TEXT, var_new_str(vm, txt->cstr)));
+        web_set_int(vm, self, "size", (int)txt->len);
+    }
     web_set_str(vm, self, "type", type);
+    vm->gc.gc_defer--;
     mstr_free(txt);
+    mstr_free(bin);
     return NULL;
 }
 
@@ -4459,7 +4688,14 @@ static var_t* native_blob_text(vm_t* vm, var_t* env, void* data) {
     (void)data;
     var_t* self = js_this(env);
     var_t* t = (self != NULL) ? get_obj(self, BLOB_TEXT) : NULL;
-    var_t* s = var_new_str(vm, (t != NULL && var_get_str(t) != NULL) ? var_get_str(t) : "");
+    var_t* s = NULL;
+    if(t != NULL && var_get_str(t) != NULL) s = var_new_str(vm, var_get_str(t));
+    else {
+        var_t* ab = (self != NULL) ? get_obj(self, BLOB_BUF) : NULL;
+        if(ab != NULL && var_is_arraybuffer(ab))
+            s = var_new_str_bin(vm, (const char*)ab->value, (uint32_t)ab->size);
+    }
+    if(s == NULL) s = var_new_str(vm, "");
     var_t* p = web_promise(vm, "resolve", s);
     return (p != NULL) ? p : s;
 }
@@ -4489,6 +4725,233 @@ static var_t* native_blob_slice(vm_t* vm, var_t* env, void* data) {
     web_set_str(vm, r, "type", "");
     mario_free(sub);
     return r;
+}
+
+/* ------------------------------------------------------------------ */
+/* ImageBitmap (createImageBitmap)                                     */
+/* ------------------------------------------------------------------ */
+#define CLS_IMAGEBITMAP "ImageBitmap"
+typedef struct {
+    void* surf;          /* embedder-owned decoded surface */
+    int   w, h;
+    int   closed;
+    int   flip;          /* imageOrientation:flipY applied at decode (surface pre-flipped) */
+    int   borrowed;      /* surface owned by the container (img element source): never image_free */
+    void* ctx;           /* embedder ctx for image_free */
+    js_web_state* st;
+} web_ib_t;
+
+static void web_ib_free(void* p) {
+    web_ib_t* ib = (web_ib_t*)p;
+    if(ib == NULL) return;
+    if(!ib->closed && !ib->borrowed && ib->surf != NULL && ib->st != NULL &&
+       ib->st->cb.image_free != NULL)
+        ib->st->cb.image_free(ib->ctx, ib->surf);
+    mario_free(ib);
+}
+
+/* Cross-bridge accessor: the GL texImage2D / 2D drawImage source resolvers
+ * hand the decoded surface back to the embedder pixel paths. */
+void* js_web_imagebitmap_surface(var_t* v, int* w, int* h) {
+    if(w != NULL) *w = 0;
+    if(h != NULL) *h = 0;
+    if(v == NULL || v->value == NULL) return NULL;
+    var_t* proto = var_get_prototype(v);
+    const char* cn = (proto != NULL)
+        ? var_get_str(var_find_own_member_var(proto, "__class_name")) : NULL;
+    if(cn == NULL || strcmp(cn, CLS_IMAGEBITMAP) != 0) return NULL;
+    web_ib_t* ib = (web_ib_t*)v->value;
+    if(ib->closed || ib->surf == NULL) return NULL;
+    if(w != NULL) *w = ib->w;
+    if(h != NULL) *h = ib->h;
+    return ib->surf;
+}
+
+/* Whether the ImageBitmap's surface was pre-flipped at decode
+ * (imageOrientation:flipY). The GL upload path XORs this with
+ * UNPACK_FLIP_Y_WEBGL so a flipY bitmap is not flipped twice (which rendered
+ * baidu's glyph atlas upside down). 0 for any non-ImageBitmap var. */
+int js_web_imagebitmap_flipped(var_t* v) {
+    if(v == NULL || v->value == NULL) return 0;
+    var_t* proto = var_get_prototype(v);
+    const char* cn = (proto != NULL)
+        ? var_get_str(var_find_own_member_var(proto, "__class_name")) : NULL;
+    if(cn == NULL || strcmp(cn, CLS_IMAGEBITMAP) != 0) return 0;
+    web_ib_t* ib = (web_ib_t*)v->value;
+    return ib->closed ? 0 : ib->flip;
+}
+
+static var_t* native_ib_close(vm_t* vm, var_t* env, void* data) {
+    (void)data; (void)vm;
+    var_t* self = js_this(env);
+    web_ib_t* ib = (self != NULL) ? (web_ib_t*)self->value : NULL;
+    if(ib != NULL && !ib->closed) {
+        if(!ib->borrowed && ib->surf != NULL && ib->st != NULL &&
+           ib->st->cb.image_free != NULL)
+            ib->st->cb.image_free(ib->ctx, ib->surf);
+        ib->surf = NULL;
+        ib->closed = 1;
+    }
+    return NULL;
+}
+
+static var_t* web_ib_reject(vm_t* vm, const char* name, const char* msg) {
+    if(getenv("EWEB_IBDBG") != NULL)
+        fprintf(stderr, "[ibdbg] reject %s: %s\n", name, msg);
+    var_t* ecls = var_find_member_var(vm->root, "Error");
+    var_t* err = (ecls != NULL)
+        ? var_new_obj(vm, var_get_prototype(ecls), NULL, NULL) : NULL;
+    if(err == NULL) err = var_new_str(vm, msg);
+    else {
+        vm->gc.gc_defer++;
+        var_add(err, "name", var_new_str(vm, name));
+        var_add(err, "message", var_new_str(vm, msg));
+        vm->gc.gc_defer--;
+    }
+    var_t* p = web_promise(vm, "reject", err);
+    return (p != NULL) ? p : var_new_null(vm);
+}
+
+/* createImageBitmap(source, options): decode an encoded-image Blob (or
+ * ArrayBuffer) through the embedder image decoder. baidu mapgl's tile worker
+ * gates its whole text-atlas leg on self.createImageBitmap && self.Promise
+ * and uploads the result as the symbol-layer texture; without it the map
+ * renders geometry but never any labels. */
+static var_t* native_createImageBitmap(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    js_web_state* st = web_state(vm);
+    var_t* src = js_arg(env, 0);
+    /* HTMLImageElement source: amap's DOM icon loader calls
+     * createImageBitmap(img) once the <img> loaded. The container already
+     * decoded it for layout - borrow that surface instead of re-decoding.
+     * It stays container-owned (web_ib_t.borrowed guards image_free). */
+    void* elem_surf = NULL; int elem_w = 0, elem_h = 0;
+    if(src != NULL && src->value != NULL && st != NULL &&
+       st->cb.bitmap_from_element != NULL && st->cb.bitmap_dims != NULL) {
+        var_t* proto = var_get_prototype(src);
+        const char* cn = (proto != NULL)
+            ? var_get_str(var_find_own_member_var(proto, "__class_name")) : NULL;
+        /* Some <img> wrappers (amap's `new Image()` icon loader) carry an empty
+         * __class_name on their prototype but a correct @@S:toStringTag, so the
+         * "Element" class check alone misses them and createImageBitmap rejects
+         * a perfectly good HTMLImageElement. Accept the HTML*Element tag too;
+         * bitmap_from_element still validates via the element's src attribute. */
+        var_t* tagv = var_find_member_var(src, "@@S:toStringTag");
+        const char* tag = (tagv != NULL) ? var_get_str(tagv) : NULL;
+        int is_elem = (cn != NULL && strcmp(cn, "Element") == 0) ||
+                      (tag != NULL && strncmp(tag, "HTML", 4) == 0 &&
+                       strstr(tag, "Element") != NULL);
+        if(is_elem) {
+            elem_surf = st->cb.bitmap_from_element(web_ctx(vm), src->value);
+            if(elem_surf != NULL)
+                st->cb.bitmap_dims(web_ctx(vm), elem_surf, &elem_w, &elem_h);
+            if(elem_surf == NULL || elem_w <= 0 || elem_h <= 0)
+                return web_ib_reject(vm, "InvalidStateError",
+                                     "createImageBitmap: image not loaded");
+        }
+    }
+    const uint8_t* bytes = NULL; uint32_t len = 0;
+    var_t* ab = (src != NULL) ? get_obj(src, BLOB_BUF) : NULL;
+    if(ab != NULL && var_is_arraybuffer(ab)) {
+        bytes = (const uint8_t*)ab->value; len = (uint32_t)ab->size;
+    } else {
+        var_t* t = (src != NULL) ? get_obj(src, BLOB_TEXT) : NULL;
+        const char* s = (t != NULL) ? var_get_str(t) : NULL;
+        if(s != NULL) { bytes = (const uint8_t*)s; len = (uint32_t)strlen(s); }
+        else if(src != NULL && var_is_arraybuffer(src)) {
+            bytes = (const uint8_t*)src->value; len = (uint32_t)src->size;
+        }
+        else if(src != NULL && (var_is_typedarray(src) || var_is_dataview(src))) {
+            /* ImageBitmapSource includes ArrayBufferView: amap's SDF worker
+             * decodes its icon atlas from a Uint8Array slice. Resolve the
+             * backing buffer + byteOffset/byteLength like TextDecoder does. */
+            var_t* buf = var_find_member_var(src, "buffer");
+            var_t* offv = var_find_member_var(src, "byteOffset");
+            var_t* blv = var_find_member_var(src, "byteLength");
+            int64_t off = (offv != NULL) ? var_get_int64(offv) : 0;
+            int64_t bl = (blv != NULL) ? var_get_int64(blv) : 0;
+            if(buf != NULL && buf->value != NULL && off >= 0 && bl > 0 &&
+               (uint64_t)(off + bl) <= (uint64_t)buf->size) {
+                bytes = (const uint8_t*)buf->value + off;
+                len = (uint32_t)bl;
+            }
+        }
+    }
+    if(elem_surf == NULL && (st == NULL || st->cb.image_decode == NULL))
+        return web_ib_reject(vm, "NotSupportedError", "createImageBitmap: no decoder");
+    if(elem_surf == NULL && (bytes == NULL || len == 0)) {
+        /* TEMP DIAG: what source shape reached the unsupported branch? */
+        if(getenv("EWEB_IBDBG") != NULL) {
+            var_t* pr = (src != NULL) ? var_get_prototype(src) : NULL;
+            const char* cn = (pr != NULL)
+                ? var_get_str(var_find_own_member_var(pr, "__class_name")) : NULL;
+            var_t* tag = (src != NULL) ? var_find_member_var(src, "@@S:toStringTag") : NULL;
+            fprintf(stderr, "[ibdbg] unsupported src type=%d cls=%s tag=%s keys=",
+                    src ? (int)src->type : -1, cn ? cn : "-",
+                    (tag != NULL && var_get_str(tag) != NULL) ? var_get_str(tag) : "-");
+            if(src != NULL && src->children.buckets != NULL) {
+                int shown = 0;
+                for(uint32_t b = 0; b < src->children.capacity && shown < 8; ++b)
+                    for(hash_entry_t* e = src->children.buckets[b];
+                        e != NULL && shown < 8; e = e->next)
+                        if(e->key != NULL) { fprintf(stderr, "%s ", e->key); shown++; }
+            }
+            fprintf(stderr, " protokeys=");
+            if(pr != NULL && pr->children.buckets != NULL) {
+                int shown = 0;
+                for(uint32_t b = 0; b < pr->children.capacity && shown < 12; ++b)
+                    for(hash_entry_t* e = pr->children.buckets[b];
+                        e != NULL && shown < 12; e = e->next)
+                        if(e->key != NULL) { fprintf(stderr, "%s ", e->key); shown++; }
+            }
+            fprintf(stderr, "\n");
+        }
+        return web_ib_reject(vm, "TypeError", "createImageBitmap: unsupported source");
+    }
+    int flip = 0;
+    var_t* opts = js_arg(env, 1);
+    if(opts != NULL && opts->type == V_OBJECT) {
+        var_t* o = get_obj(opts, "imageOrientation");
+        const char* os = (o != NULL) ? var_get_str(o) : NULL;
+        if(os != NULL && !strcmp(os, "flipY")) flip = 1;
+    }
+    int w = 0, h = 0;
+    void* surf; int borrowed = 0;
+    if(elem_surf != NULL) {
+        /* Borrowed element surface: already decoded by the container, not
+         * pre-flipped; image_free must never run on it. */
+        surf = elem_surf; w = elem_w; h = elem_h; borrowed = 1; flip = 0;
+    } else {
+        surf = st->cb.image_decode(web_ctx(vm), bytes, (int)len, flip, &w, &h);
+    }
+    if(getenv("EWEB_IBDBG") != NULL)
+        fprintf(stderr, "[ibdbg] create len=%u flip=%d surf=%p wh=%dx%d borrowed=%d\n",
+                len, flip, surf, w, h, borrowed);
+    if(surf == NULL || w <= 0 || h <= 0)
+        return web_ib_reject(vm, "InvalidStateError", "createImageBitmap: decode failed");
+    web_ib_t* ib = (web_ib_t*)mario_malloc((uint32_t)sizeof(web_ib_t));
+    if(ib == NULL) {
+        if(!borrowed && st->cb.image_free != NULL) st->cb.image_free(web_ctx(vm), surf);
+        return web_ib_reject(vm, "InvalidStateError", "createImageBitmap: oom");
+    }
+    memset(ib, 0, sizeof(*ib));
+    ib->surf = surf; ib->w = w; ib->h = h; ib->flip = flip; ib->borrowed = borrowed;
+    ib->ctx = web_ctx(vm); ib->st = st;
+    vm->gc.gc_defer++;
+    var_t* obj = new_obj(vm, CLS_IMAGEBITMAP, 0);
+    if(obj == NULL) {
+        vm->gc.gc_defer--;
+        if(!borrowed && st->cb.image_free != NULL) st->cb.image_free(web_ctx(vm), surf);
+        mario_free(ib);
+        return web_ib_reject(vm, "InvalidStateError", "createImageBitmap: oom");
+    }
+    obj->value = ib;
+    obj->free_func = web_ib_free;
+    web_set_int(vm, obj, "width", w);
+    web_set_int(vm, obj, "height", h);
+    var_t* p = web_promise(vm, "resolve", obj);
+    vm->gc.gc_defer--;
+    return (p != NULL) ? p : obj;
 }
 
 static var_t* fd_entries_var(vm_t* vm, var_t* self) {
@@ -4637,6 +5100,7 @@ static var_t* native_fd_foreach(vm_t* vm, var_t* env, void* data) {
         var_array_add(args, var_new_str(vm, usp_pair_value(pn->var)));
         var_array_add(args, var_new_str(vm, usp_pair_name(pn->var)));
         var_array_add(args, self);
+        var_array_reverse(args); /* call_m_func expects the last arg at index 0 */
         var_t* r = call_m_func(vm, NULL, cb, args);
         var_unref(args);
         if(r != NULL) var_unref(r);
@@ -5545,6 +6009,14 @@ static var_t* native_url_createObjectURL(vm_t* vm, var_t* env, void* data) {
     snprintf(url, sizeof url, "blob:eweb/%d", g_bloburl_n);
     g_bloburl[g_bloburl_n].url = strdup(url);
     g_bloburl[g_bloburl_n].text = strdup(text);
+    /* TEMP EWEB_WKDBG: dump blob worker bundles for offline repro. */
+    if(getenv("EWEB_WKDBG") != NULL) {
+        char path[128];
+        snprintf(path, sizeof path, "/tmp/eweb_blob_%d.js", g_bloburl_n);
+        FILE* f = fopen(path, "w");
+        if(f != NULL) { fputs(text, f); fclose(f); }
+        fprintf(stderr, "[wkdbg] blob dump %s len=%zu\n", path, strlen(text));
+    }
     g_bloburl_n++;
     return var_new_str(vm, url);
 }
@@ -5974,6 +6446,386 @@ static var_t* native_crypto_subtle_unsupported(vm_t* vm, var_t* env, void* data)
     return (p != NULL) ? p : var_new_null(vm);
 }
 
+/* Shared reject for the partial WebCrypto surface: a NotSupportedError-shaped
+ * reason delivered through a rejected promise, exactly like digest above. */
+static var_t* web_subtle_reject(vm_t* vm, const char* msg) {
+    if(getenv("EWEB_CRYPTDBG") != NULL)
+        fprintf(stderr, "[cryptdbg] reject: %s\n", msg);
+    var_t* reason = var_new_obj_no_proto(vm, NULL, NULL);
+    vm->gc.gc_defer++;
+    var_add(reason, "name",    var_new_str(vm, "NotSupportedError"));
+    var_add(reason, "message", var_new_str(vm, msg));
+    vm->gc.gc_defer--;
+    var_t* p = web_promise(vm, "reject", reason);
+    return (p != NULL) ? p : var_new_null(vm);
+}
+
+/* SHA family dispatch over the hash cores above (384 = truncated 512). */
+static int web_sha_id(const char* s) {
+    if(s == NULL) return 0;
+    if(sha_name_eq(s, "SHA-1"))   return 1;
+    if(sha_name_eq(s, "SHA-256")) return 256;
+    if(sha_name_eq(s, "SHA-384")) return 384;
+    if(sha_name_eq(s, "SHA-512")) return 512;
+    return 0;
+}
+static uint32_t web_sha_outlen(int id) {
+    return id == 1 ? 20 : id == 256 ? 32 : id == 384 ? 48 : 64;
+}
+static uint32_t web_sha_block(int id) { return id >= 384 ? 128 : 64; }
+static void web_sha_hash(int id, const uint8_t* b, uint32_t l, uint8_t* out) {
+    if(id == 1)         sha1_hash(b, l, out);
+    else if(id == 256)  sha256_hash(b, l, out);
+    else if(id == 384) { uint8_t full[64]; sha512_hash(b, l, full); memcpy(out, full, 48); }
+    else                sha512_hash(b, l, out);
+}
+
+/* RFC 2104 HMAC over the SHA cores. Keys longer than the block size are
+ * hashed first; short keys are zero-padded. out must hold web_sha_outlen(id). */
+static void web_hmac(int id, const uint8_t* key, uint32_t keylen,
+                     const uint8_t* data, uint32_t datalen, uint8_t* out) {
+    uint32_t block = web_sha_block(id);
+    uint32_t olen  = web_sha_outlen(id);
+    uint8_t k[128];
+    memset(k, 0, sizeof(k));
+    if(keylen > block) {
+        web_sha_hash(id, key, keylen, k);
+    } else if(keylen > 0) {
+        memcpy(k, key, keylen);
+    }
+    uint8_t* pad = (uint8_t*)mario_malloc(block + (datalen ? datalen : 1));
+    if(pad == NULL) { memset(out, 0, olen); return; }
+    for(uint32_t i = 0; i < block; ++i) pad[i] = k[i] ^ 0x36;
+    if(datalen > 0) memcpy(pad + block, data, datalen);
+    uint8_t inner[64];
+    web_sha_hash(id, pad, block + datalen, inner);
+    for(uint32_t i = 0; i < block; ++i) pad[i] = k[i] ^ 0x5c;
+    memcpy(pad + block, inner, olen);
+    web_sha_hash(id, pad, block + olen, out);
+    mario_free(pad);
+}
+
+/* AES (FIPS-197) byte-oriented core for crypto.subtle AES-CBC. The amap
+ * analytics sdk imports a raw AES key and encrypts/decrypts its report
+ * payloads; without it the sdk init rejects ("[AES] init failed").
+ * State is kept column-major flat: s[4*c + r] == input byte 4*c + r. */
+static const uint8_t web_aes_sbox[256] = {
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+};
+static uint8_t web_aes_isbox[256];
+static int web_aes_isbox_ready = 0;
+static void web_aes_isbox_init(void) {
+    if(web_aes_isbox_ready) return;
+    for(int i = 0; i < 256; ++i) web_aes_isbox[web_aes_sbox[i]] = (uint8_t)i;
+    web_aes_isbox_ready = 1;
+}
+static uint8_t web_aes_xtime(uint8_t x) {
+    return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1b : 0x00));
+}
+static uint8_t web_aes_mul(uint8_t a, uint8_t b) {
+    uint8_t r = 0;
+    while(b) {
+        if(b & 1) r ^= a;
+        a = web_aes_xtime(a);
+        b >>= 1;
+    }
+    return r;
+}
+typedef struct { uint8_t rk[240]; int nr; } web_aes_key;
+static void web_aes_expand(web_aes_key* k, const uint8_t* key, int bits) {
+    int nk = bits / 32;
+    k->nr = nk + 6;
+    memcpy(k->rk, key, (size_t)(bits / 8));
+    uint8_t rcon = 1, tmp[4];
+    int n = bits / 8, total = 16 * (k->nr + 1);
+    while(n < total) {
+        memcpy(tmp, k->rk + n - 4, 4);
+        if(n % (4 * nk) == 0) {
+            uint8_t t = tmp[0];
+            tmp[0] = (uint8_t)(web_aes_sbox[tmp[1]] ^ rcon);
+            tmp[1] = web_aes_sbox[tmp[2]];
+            tmp[2] = web_aes_sbox[tmp[3]];
+            tmp[3] = web_aes_sbox[t];
+            rcon = web_aes_xtime(rcon);
+        } else if(nk > 6 && n % (4 * nk) == 16) {
+            for(int i = 0; i < 4; ++i) tmp[i] = web_aes_sbox[tmp[i]];
+        }
+        for(int i = 0; i < 4; ++i) { k->rk[n] = (uint8_t)(k->rk[n - 4 * nk] ^ tmp[i]); ++n; }
+    }
+}
+static void web_aes_enc_block(const web_aes_key* k, const uint8_t* in, uint8_t* out) {
+    uint8_t s[16], t[16];
+    memcpy(s, in, 16);
+    for(int i = 0; i < 16; ++i) s[i] ^= k->rk[i];
+    for(int round = 1; round <= k->nr; ++round) {
+        for(int i = 0; i < 16; ++i) s[i] = web_aes_sbox[s[i]];
+        memcpy(t, s, 16);
+        for(int c = 0; c < 4; ++c)
+            for(int r = 0; r < 4; ++r)
+                s[4 * c + r] = t[4 * ((c + r) & 3) + r];
+        if(round != k->nr) {
+            for(int c = 0; c < 4; ++c) {
+                uint8_t a0 = s[4*c], a1 = s[4*c+1], a2 = s[4*c+2], a3 = s[4*c+3];
+                s[4*c]   = (uint8_t)(web_aes_xtime(a0) ^ (web_aes_xtime(a1) ^ a1) ^ a2 ^ a3);
+                s[4*c+1] = (uint8_t)(a0 ^ web_aes_xtime(a1) ^ (web_aes_xtime(a2) ^ a2) ^ a3);
+                s[4*c+2] = (uint8_t)(a0 ^ a1 ^ web_aes_xtime(a2) ^ (web_aes_xtime(a3) ^ a3));
+                s[4*c+3] = (uint8_t)((web_aes_xtime(a0) ^ a0) ^ a1 ^ a2 ^ web_aes_xtime(a3));
+            }
+        }
+        for(int i = 0; i < 16; ++i) s[i] ^= k->rk[16 * round + i];
+    }
+    memcpy(out, s, 16);
+}
+static void web_aes_dec_block(const web_aes_key* k, const uint8_t* in, uint8_t* out) {
+    uint8_t s[16], t[16];
+    memcpy(s, in, 16);
+    for(int i = 0; i < 16; ++i) s[i] ^= k->rk[16 * k->nr + i];
+    for(int round = k->nr - 1; round >= 0; --round) {
+        memcpy(t, s, 16);
+        for(int c = 0; c < 4; ++c)
+            for(int r = 0; r < 4; ++r)
+                s[4 * c + r] = t[4 * ((c - r) & 3) + r];
+        for(int i = 0; i < 16; ++i) s[i] = web_aes_isbox[s[i]];
+        for(int i = 0; i < 16; ++i) s[i] ^= k->rk[16 * round + i];
+        if(round != 0) {
+            for(int c = 0; c < 4; ++c) {
+                uint8_t a0 = s[4*c], a1 = s[4*c+1], a2 = s[4*c+2], a3 = s[4*c+3];
+                s[4*c]   = (uint8_t)(web_aes_mul(a0,14) ^ web_aes_mul(a1,11) ^ web_aes_mul(a2,13) ^ web_aes_mul(a3,9));
+                s[4*c+1] = (uint8_t)(web_aes_mul(a0,9)  ^ web_aes_mul(a1,14) ^ web_aes_mul(a2,11) ^ web_aes_mul(a3,13));
+                s[4*c+2] = (uint8_t)(web_aes_mul(a0,13) ^ web_aes_mul(a1,9)  ^ web_aes_mul(a2,14) ^ web_aes_mul(a3,11));
+                s[4*c+3] = (uint8_t)(web_aes_mul(a0,11) ^ web_aes_mul(a1,13) ^ web_aes_mul(a2,9)  ^ web_aes_mul(a3,14));
+            }
+        }
+    }
+    memcpy(out, s, 16);
+}
+/* CBC with PKCS#7. encrypt: out holds dlen rounded up to 16 (+1 full pad
+ * block when aligned). decrypt: out holds dlen bytes; *outlen shrinks by the
+ * pad. Returns 0 on success, -1 on bad input/padding. */
+#define WEB_AES_MAX_DATA (1u << 20)
+static int web_aes_cbc_encrypt(const web_aes_key* k, const uint8_t iv[16],
+                               const uint8_t* d, uint32_t dl, uint8_t* out) {
+    uint8_t chain[16], blk[16];
+    memcpy(chain, iv, 16);
+    uint32_t full = dl & ~15u;
+    for(uint32_t off = 0; off < full; off += 16) {
+        for(int i = 0; i < 16; ++i) blk[i] = (uint8_t)(d[off + i] ^ chain[i]);
+        web_aes_enc_block(k, blk, out + off);
+        memcpy(chain, out + off, 16);
+    }
+    uint8_t pad = (uint8_t)(16 - (dl & 15));
+    memset(blk, 0, 16);
+    if(dl & 15) memcpy(blk, d + full, dl & 15);
+    for(int i = 0; i < 16; ++i) blk[i] ^= chain[i];
+    /* pad bytes occupy the tail; xor with chain only touches the data part,
+     * so fill the pad AFTER the xor pass */
+    for(int i = (int)(dl & 15); i < 16; ++i) blk[i] = (uint8_t)(pad ^ chain[i]);
+    web_aes_enc_block(k, blk, out + full);
+    return 0;
+}
+static int web_aes_cbc_decrypt(const web_aes_key* k, const uint8_t iv[16],
+                               const uint8_t* d, uint32_t dl, uint8_t* out, uint32_t* outlen) {
+    if(dl == 0 || (dl & 15)) return -1;
+    uint8_t chain[16], blk[16];
+    memcpy(chain, iv, 16);
+    for(uint32_t off = 0; off < dl; off += 16) {
+        web_aes_dec_block(k, d + off, blk);
+        for(int i = 0; i < 16; ++i) out[off + i] = (uint8_t)(blk[i] ^ chain[i]);
+        memcpy(chain, d + off, 16);
+    }
+    uint8_t pad = out[dl - 1];
+    if(pad == 0 || pad > 16) return -1;
+    for(uint32_t i = dl - pad; i < dl; ++i)
+        if(out[i] != pad) return -1;
+    *outlen = dl - pad;
+    return 0;
+}
+
+/* crypto.subtle.importKey("raw", bytes, {name:"HMAC", hash:"SHA-256"},
+ * extractable, usages) -> Promise<CryptoKey>. The amap login sdk signs its
+ * client-info blob with HMAC-SHA256; without importKey/sign the sdk init
+ * rejects and the page lands on its error boundary. The key object keeps the
+ * raw bytes in a hidden member and exposes the spec-shaped public surface
+ * (type/extractable/algorithm/usages) so feature tests read sane values. */
+static var_t* native_crypto_subtle_importKey(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    var_t* fmt  = js_arg(env, 0);
+    var_t* algo = js_arg(env, 2);
+    const char* fs = var_get_str(fmt);
+    var_t* nm = (algo != NULL) ? var_find_member_var(algo, "name") : NULL;
+    const char* an = (nm != NULL) ? var_get_str(nm) : var_get_str(algo);
+    var_t* hv = (algo != NULL) ? var_find_member_var(algo, "hash") : NULL;
+    var_t* hn = (hv != NULL) ? var_find_member_var(hv, "name") : NULL;
+    const char* hs = (hn != NULL) ? var_get_str(hn) : var_get_str(hv);
+    int hid = web_sha_id(hs);
+    int is_hmac = (an != NULL && sha_name_eq(an, "HMAC") && hid != 0);
+    int is_aescbc = (an != NULL && sha_name_eq(an, "AES-CBC"));
+    if(getenv("EWEB_CRYPTDBG") != NULL)
+        fprintf(stderr, "[cryptdbg] importKey fmt=%s algo=%s hash=%s hid=%d\n",
+                fs ? fs : "-", an ? an : "-", hs ? hs : "-", hid);
+    if(fs == NULL || !sha_name_eq(fs, "raw") || (!is_hmac && !is_aescbc))
+        return web_subtle_reject(vm, "crypto.subtle.importKey: only raw HMAC/AES-CBC keys are supported");
+    uint32_t klen = 0;
+    uint8_t* owned = NULL;
+    const uint8_t* kb = web_bytes(js_arg(env, 1), &klen, &owned);
+    if(is_aescbc && klen != 16 && klen != 24 && klen != 32) {
+        if(owned != NULL) mario_free(owned);
+        return web_subtle_reject(vm, "crypto.subtle.importKey: AES key must be 128/192/256 bits");
+    }
+    var_t* raw = web_arraybuffer(vm, kb, klen);
+    if(owned != NULL) mario_free(owned);
+    if(raw == NULL)
+        return web_subtle_reject(vm, "crypto.subtle.importKey: bad key data");
+    var_t* key = var_new_obj_no_proto(vm, NULL, NULL);
+    vm->gc.gc_defer++;
+    node_t* rn = var_add(key, "@@ck_raw", raw);
+    if(rn != NULL) { rn->invisable = 1; rn->be_unenumerable = 1; }
+    node_t* hh = var_add(key, "@@ck_hash", var_new_int(vm, hid));
+    if(hh != NULL) { hh->invisable = 1; hh->be_unenumerable = 1; }
+    node_t* ag = var_add(key, "@@ck_alg", var_new_str(vm, is_aescbc ? "AES-CBC" : "HMAC"));
+    if(ag != NULL) { ag->invisable = 1; ag->be_unenumerable = 1; }
+    var_add(key, "type", var_new_str(vm, "secret"));
+    var_add(key, "extractable", var_new_bool(vm, false));
+    var_t* alg = var_new_obj_no_proto(vm, NULL, NULL);
+    if(is_aescbc) {
+        var_add(alg, "name", var_new_str(vm, "AES-CBC"));
+        var_add(alg, "length", var_new_int(vm, (int)klen * 8));
+    } else {
+        var_add(alg, "name", var_new_str(vm, "HMAC"));
+        var_t* hobj = var_new_obj_no_proto(vm, NULL, NULL);
+        var_add(hobj, "name", var_new_str(vm, hs));
+        var_add(alg, "hash", hobj);
+        var_add(alg, "length", var_new_int(vm, (int)klen * 8));
+    }
+    var_add(key, "algorithm", alg);
+    var_t* us = var_new_array(vm);
+    var_t* ua = js_arg(env, 4);
+    if(ua != NULL && ua->is_array) {
+        uint32_t n = var_array_size(ua);
+        for(uint32_t i = 0; i < n; ++i) {
+            node_t* nd = var_array_get(ua, (int32_t)i);
+            if(nd != NULL) var_array_add(us, nd->var);
+        }
+    }
+    var_add(key, "usages", us);
+    vm->gc.gc_defer--;
+    var_t* p = web_promise(vm, "resolve", key);
+    return (p != NULL) ? p : key;
+}
+
+/* crypto.subtle.sign("HMAC", key, data) -> Promise<ArrayBuffer>. Only keys
+ * produced by importKey above are accepted (hidden @@ck_raw marker). */
+static var_t* native_crypto_subtle_sign(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    var_t* algo = js_arg(env, 0);
+    var_t* key  = js_arg(env, 1);
+    var_t* nm = (algo != NULL) ? var_find_member_var(algo, "name") : NULL;
+    const char* an = (nm != NULL) ? var_get_str(nm) : var_get_str(algo);
+    var_t* raw = (key != NULL) ? var_find_member_var(key, "@@ck_raw") : NULL;
+    var_t* hidv = (key != NULL) ? var_find_member_var(key, "@@ck_hash") : NULL;
+    if(an == NULL || !sha_name_eq(an, "HMAC") ||
+       raw == NULL || !var_is_arraybuffer(raw) || hidv == NULL)
+        return web_subtle_reject(vm, "crypto.subtle.sign: only HMAC with an imported key is supported");
+    int hid = (int)var_get_int(hidv);
+    if(hid != 1 && hid != 256 && hid != 384 && hid != 512)
+        return web_subtle_reject(vm, "crypto.subtle.sign: unknown key hash");
+    uint32_t dlen = 0;
+    uint8_t* owned = NULL;
+    const uint8_t* db = web_bytes(js_arg(env, 2), &dlen, &owned);
+    uint8_t out[64];
+    web_hmac(hid, (const uint8_t*)raw->value, (uint32_t)raw->size, db, dlen, out);
+    if(owned != NULL) mario_free(owned);
+    var_t* ab = web_arraybuffer(vm, out, web_sha_outlen(hid));
+    var_t* p = web_promise(vm, "resolve", ab);
+    return (p != NULL) ? p : ab;
+}
+
+/* crypto.subtle.encrypt/decrypt({name:"AES-CBC", iv}, key, data) ->
+ * Promise<ArrayBuffer>. PKCS#7 padding, 16-byte iv, keys from importKey
+ * above (@@ck_alg marker). Shared body; `dec` selects the direction. */
+static var_t* web_subtle_aes_cbc(vm_t* vm, var_t* env, int dec) {
+    var_t* algo = js_arg(env, 0);
+    var_t* key  = js_arg(env, 1);
+    var_t* nm = (algo != NULL) ? var_find_member_var(algo, "name") : NULL;
+    const char* an = (nm != NULL) ? var_get_str(nm) : var_get_str(algo);
+    var_t* raw = (key != NULL) ? var_find_member_var(key, "@@ck_raw") : NULL;
+    var_t* algm = (key != NULL) ? var_find_member_var(key, "@@ck_alg") : NULL;
+    const char* ks = (algm != NULL) ? var_get_str(algm) : NULL;
+    if(an == NULL || !sha_name_eq(an, "AES-CBC") ||
+       raw == NULL || !var_is_arraybuffer(raw) || ks == NULL || strcmp(ks, "AES-CBC") != 0)
+        return web_subtle_reject(vm, dec ? "crypto.subtle.decrypt: only AES-CBC with an imported key is supported"
+                                         : "crypto.subtle.encrypt: only AES-CBC with an imported key is supported");
+    uint32_t klen = (uint32_t)raw->size;
+    if(klen != 16 && klen != 24 && klen != 32)
+        return web_subtle_reject(vm, "crypto.subtle: bad AES key length");
+    uint32_t ivlen = 0;
+    uint8_t* ivowned = NULL;
+    var_t* ivv = (algo != NULL) ? var_find_member_var(algo, "iv") : NULL;
+    const uint8_t* ivb = web_bytes(ivv, &ivlen, &ivowned);
+    if(ivb == NULL || ivlen != 16) {
+        if(ivowned != NULL) mario_free(ivowned);
+        return web_subtle_reject(vm, "crypto.subtle: AES-CBC requires a 16-byte iv");
+    }
+    uint8_t iv[16];
+    memcpy(iv, ivb, 16);
+    if(ivowned != NULL) mario_free(ivowned);
+    uint32_t dlen = 0;
+    uint8_t* owned = NULL;
+    const uint8_t* db = web_bytes(js_arg(env, 2), &dlen, &owned);
+    if((db == NULL && dlen != 0) || dlen > WEB_AES_MAX_DATA || (dec && (dlen == 0 || (dlen & 15)))) {
+        if(owned != NULL) mario_free(owned);
+        return web_subtle_reject(vm, "crypto.subtle: bad AES-CBC data");
+    }
+    web_aes_key k;
+    web_aes_expand(&k, (const uint8_t*)raw->value, (int)klen * 8);
+    web_aes_isbox_init();
+    uint32_t olen = dec ? dlen : ((dlen + 16) & ~15u);
+    uint8_t* out = (uint8_t*)mario_malloc(olen ? olen : 16);
+    if(out == NULL) {
+        if(owned != NULL) mario_free(owned);
+        return web_subtle_reject(vm, "crypto.subtle: out of memory");
+    }
+    int rc;
+    if(dec) rc = web_aes_cbc_decrypt(&k, iv, db, dlen, out, &olen);
+    else    rc = web_aes_cbc_encrypt(&k, iv, db, dlen, out);
+    if(owned != NULL) mario_free(owned);
+    if(rc != 0) {
+        mario_free(out);
+        return web_subtle_reject(vm, "crypto.subtle.decrypt: bad padding or ciphertext");
+    }
+    var_t* ab = web_arraybuffer(vm, out, olen);
+    mario_free(out);
+    if(ab == NULL) return web_subtle_reject(vm, "crypto.subtle: out of memory");
+    if(getenv("EWEB_CRYPTDBG") != NULL)
+        fprintf(stderr, "[cryptdbg] %s bits=%u in=%u out=%u\n",
+                dec ? "decrypt" : "encrypt", (unsigned)klen * 8, (unsigned)dlen, (unsigned)olen);
+    var_t* p = web_promise(vm, "resolve", ab);
+    return (p != NULL) ? p : ab;
+}
+static var_t* native_crypto_subtle_encrypt(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    return web_subtle_aes_cbc(vm, env, 0);
+}
+static var_t* native_crypto_subtle_decrypt(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    return web_subtle_aes_cbc(vm, env, 1);
+}
+
 /* ------------------------------------------------------------------ */
 /* Global <-> window mirroring                                        */
 /* ------------------------------------------------------------------ */
@@ -6347,7 +7199,10 @@ static var_t* native_worker_ctor(vm_t* vm, var_t* env, void* data) {
         fprintf(stderr, "[wkdbg] new Worker(%s)\n", url ? url : "?");
     var_add(self, "url", var_new_str(vm, url ? url : ""));
     /* Recover the blob script text so postMessage can actually start the
-     * worker; a classic (http) URL has no inline source and stays inert. */
+     * worker; a classic (http) URL has no inline source - worker_boot fetches
+     * it over the http_request hook on first postMessage (baidu mapgl's
+     * vector-tile decoder is a classic-URL worker: /res/newui/worker_wasm_*.js;
+     * leaving it inert stalled every tile request and the map stayed gray). */
     const char* src = bloburl_lookup(url);
     if(src != NULL) var_add(self, "@@wsrc", var_new_str(vm, src));
     var_add(self, "onmessage", var_new_null(vm));
@@ -6365,33 +7220,340 @@ static var_t* native_worker_ctor(vm_t* vm, var_t* env, void* data) {
  * with a {data} event, which runs the worker's REAL code - including its
  * XMLHttpRequests - rather than silently dropping them the way the old noop
  * postMessage did.  That drop was a hard stall: fingerprint/token SDKs hand the
- * request to a blob worker and await its onmessage reply forever. */
-static var_t* worker_self_post(vm_t* vm, var_t* env, void* data) {
-    var_t* worker = (var_t*)data;
-    if(worker == NULL) return NULL;
-    var_t* cb = var_find_own_member_var(worker, "onmessage");
-    if(cb == NULL || !cb->is_func) return NULL;
-    var_t* msg = js_arg(env, 0);
+ * request to a blob worker and await its onmessage reply forever.
+ *
+ * Handler registration comes in three shapes, all of which must land on the
+ * instance: bare `onmessage = fn` (captured by the wrapper's return), the
+ * worker-side `self.onmessage = fn` (amap's AMapWorker ctor), and
+ * `addEventListener("message", fn)` on either side (amap's Actor reply path
+ * listens on the main-thread Worker object). The old no-op addEventListener
+ * plus a shim whose onmessage writes went nowhere dropped BOTH legs of amap's
+ * flydata tile pipeline: loadFlyData never reached the worker and its replies
+ * never reached the Actor, leaving every tile LOADING and the map blank. */
+
+/* "message" listener registries, one per pipe direction, both hung off the
+ * instance: "@@wlisteners" holds main-thread Worker.addEventListener hooks
+ * (they receive the worker's REPLIES), "@@wslisteners" holds worker-side
+ * self.addEventListener hooks (they receive main->worker REQUESTS). Same
+ * {type, fn} record shape as the XHR registry. */
+static var_t* worker_listeners(vm_t* vm, var_t* worker, const char* key, bool create) {
+    var_t* arr = get_obj(worker, key);
+    if(arr == NULL && create) {
+        vm->gc.gc_defer++;
+        arr = var_new_array(vm);
+        var_add(worker, key, arr);
+        vm->gc.gc_defer--;
+    }
+    return arr;
+}
+
+static void worker_add_listener(vm_t* vm, var_t* worker, const char* key,
+                                var_t* type_v, var_t* fn) {
+    mstr_t* ts = mstr_new("");
+    const char* type = js_cstr(type_v, ts);
+    if(type != NULL && type[0] != 0 && fn != NULL && fn->is_func) {
+        var_t* arr = worker_listeners(vm, worker, key, true);
+        if(arr != NULL) {
+            vm->gc.gc_defer++;
+            var_t* rec = var_new_obj(vm, NULL, NULL, NULL);
+            var_add(rec, "type", var_new_str(vm, type));
+            var_add(rec, "fn", fn);
+            var_array_add(arr, rec);
+            vm->gc.gc_defer--;
+        }
+    }
+    mstr_free(ts);
+}
+
+static void worker_remove_listener(vm_t* vm, var_t* worker, const char* key,
+                                   var_t* type_v, var_t* fn) {
+    var_t* arr = worker_listeners(vm, worker, key, false);
+    if(arr == NULL) return;
+    mstr_t* ts = mstr_new("");
+    const char* type = js_cstr(type_v, ts);
+    int n = (int)var_array_size(arr);
+    for(int i = 0; i < n; ++i) {
+        node_t* nd = var_array_get(arr, i);
+        if(nd == NULL || nd->var == NULL) continue;
+        var_t* tv = get_obj(nd->var, "type");
+        var_t* fv = get_obj(nd->var, "fn");
+        const char* tstr = (tv != NULL) ? var_get_str(tv) : NULL;
+        if(tstr != NULL && type != NULL && strcmp(tstr, type) == 0 && fv == fn)
+            var_add(nd->var, "fn", var_new_null(vm));   /* neutralise in place */
+    }
+    mstr_free(ts);
+}
+
+/* Deliver one {data} event. to_worker=false targets the main-thread side
+ * (page's worker.onmessage + Worker.addEventListener listeners) and is used
+ * for the worker's replies; to_worker=true targets the worker body
+ * (self.onmessage / boot-captured handler + self.addEventListener listeners)
+ * and is used for main->worker requests. */
+/* TEMP DIAG: one member of a worker reply, name + type + shape. */
+typedef struct { const char* pre; } wk_shape_ctx;
+static void wk_reply_shape_each(const char* key, void* value, void* user_data) {
+    wk_shape_ctx* sc = (wk_shape_ctx*)user_data;
+    const char* pre = (sc != NULL && sc->pre != NULL) ? sc->pre : "";
+    node_t* nd = (node_t*)value;
+    if(nd == NULL || nd->var == NULL) return;
+    var_t* v = nd->var;
+    char extra[96];
+    extra[0] = 0;
+    if(v->is_array)
+        snprintf(extra, sizeof(extra), " len=%u", (unsigned)var_array_size(v));
+    else if(v->children.buckets != NULL)
+        snprintf(extra, sizeof(extra), " members=%u", (unsigned)hash_map_size(&v->children));
+    else if(v->type == V_STRING && var_get_str(v) != NULL)
+        snprintf(extra, sizeof(extra), " str=%.40s", var_get_str(v));
+    fprintf(stderr, "[wkdbg]   %s.%s type=%d%s\n", pre, key ? key : "?", (int)v->type, extra);
+}
+static void wk_dump_shape(var_t* msg, const char* pre) {
+    if(msg == NULL || msg->children.buckets == NULL) return;
+    wk_shape_ctx sc;
+    sc.pre = pre;
+    hash_map_iterate(&msg->children, wk_reply_shape_each, &sc);
+}
+
+static void worker_dispatch(vm_t* vm, var_t* worker, var_t* msg, bool to_worker) {
     var_t* ev = var_new_obj_no_proto(vm, NULL, NULL);
-    if(ev == NULL) return NULL;
+    if(ev == NULL) return;
+    vm->gc.gc_defer++;
     var_add(ev, "data", (msg != NULL) ? var_ref(msg) : var_new_null(vm));
     var_t* cargs = var_new_array(vm);
     var_array_add(cargs, ev);
-    var_t* r = call_m_func(vm, worker, cb, cargs);
-    if(r != NULL) var_unref(r);
+    var_t* cb;
+    if(to_worker) {
+        cb = get_obj(worker, "@@wselfmsg");
+        if(cb == NULL || !cb->is_func) cb = get_obj(worker, "@@whandler");
+    } else {
+        cb = var_find_own_member_var(worker, "onmessage");
+    }
+    if(cb != NULL && cb->is_func) {
+        var_t* r = call_m_func(vm, worker, cb, cargs);
+        if(r != NULL) var_unref(r);
+        if(getenv("EWEB_WKDBG") != NULL && vm->propagating_err != NULL) {
+            var_t* em = get_obj(vm->propagating_err, "message");
+            var_t* ek = get_obj(vm->propagating_err, "stack");
+            fprintf(stderr, "[wkdbg] dispatch threw msg=%.200s stack=%.500s\n",
+                    (em != NULL && var_get_str(em)) ? var_get_str(em) : "?",
+                    (ek != NULL && var_get_str(ek)) ? var_get_str(ek) : "?");
+        }
+    }
+    var_t* arr = worker_listeners(vm, worker,
+                                  to_worker ? "@@wslisteners" : "@@wlisteners", false);
+    if(getenv("EWEB_WKDBG") != NULL)
+        fprintf(stderr, "[wkdbg] dispatch to_worker=%d cb=%d listeners=%d\n",
+                to_worker ? 1 : 0, (cb != NULL && cb->is_func) ? 1 : 0,
+                arr ? (int)var_array_size(arr) : 0);
+    /* Reply-content probe: baidu's worker wraps decode failures in try/catch
+     * and posts {error:"parse_error"} instead of throwing, so a reply count
+     * alone cannot tell real tile data from silently swallowed wasm traps. */
+    if(getenv("EWEB_WKDBG") != NULL && !to_worker && msg != NULL) {
+        var_t* er = get_obj(msg, "error");
+        var_t* ac = get_obj(msg, "action");
+        var_t* tk = get_obj(msg, "tileKey");
+        var_t* rid = get_obj(msg, "id");
+        fprintf(stderr, "[wkdbg] reply type=%d members=%u error=%.80s action=%.40s tileKey=%.60s id=%.40s\n",
+                (int)msg->type,
+                (msg->children.buckets != NULL)
+                    ? (unsigned)hash_map_size(&msg->children) : 0u,
+                (er != NULL && var_get_str(er)) ? var_get_str(er) : "-",
+                (ac != NULL && var_get_str(ac)) ? var_get_str(ac) : "-",
+                (tk != NULL && var_get_str(tk)) ? var_get_str(tk) : "-",
+                (rid != NULL && var_get_str(rid)) ? var_get_str(rid) : "-");
+        /* TEMP DIAG: member-name/shape dump of the first replies, to tell
+         * real tile geometry from empty acks. Remove with the other probes. */
+        static int s_wkshape = 0;
+        if(s_wkshape < 16) {
+            s_wkshape++;
+            wk_dump_shape(msg, "rep");
+            if(er != NULL && er->children.buckets != NULL) {
+                wk_dump_shape(er, "rep.error");
+                mstr_t* tmp = mstr_new("");
+                fprintf(stderr, "[wkdbg] rep.error json=%.300s\n", js_cstr(er, tmp));
+                mstr_free(tmp);
+                var_t* em = get_obj(er, "message");
+                var_t* en = get_obj(er, "name");
+                fprintf(stderr, "[wkdbg] rep.error name=%.60s message=%.200s\n",
+                        (en != NULL && var_get_str(en)) ? var_get_str(en) : "-",
+                        (em != NULL && var_get_str(em)) ? var_get_str(em) : "-");
+                {
+                    const char* tl = mario_last_throw_loc();
+                    if(tl != NULL && tl[0] != 0)
+                        fprintf(stderr, "[wkdbg] rep.error lastthrow:\n%s", tl);
+                }
+            }
+        }
+    }
+    if(getenv("EWEB_WKDBG") != NULL && to_worker && msg != NULL) {
+        var_t* rt = get_obj(msg, "type");
+        var_t* rid = get_obj(msg, "id");
+        fprintf(stderr, "[wkdbg] req type=%.40s id=%.40s\n",
+                (rt != NULL && var_get_str(rt)) ? var_get_str(rt) : "-",
+                (rid != NULL && var_get_str(rid)) ? var_get_str(rid) : "-");
+        static int s_wkreq = 0;
+        if(s_wkreq < 10) {
+            s_wkreq++;
+            wk_dump_shape(msg, "req");
+            var_t* rd = get_obj(msg, "data");
+            if(rd != NULL && rd->children.buckets != NULL) {
+                mstr_t* tmp = mstr_new("");
+                fprintf(stderr, "[wkdbg] req.data json=%.300s\n", js_cstr(rd, tmp));
+                mstr_free(tmp);
+            }
+        }
+    }
+    if(arr != NULL) {
+        int n = (int)var_array_size(arr);
+        for(int i = 0; i < n; ++i) {
+            node_t* nd = var_array_get(arr, i);
+            if(nd == NULL || nd->var == NULL) continue;
+            var_t* tv = get_obj(nd->var, "type");
+            var_t* fv = get_obj(nd->var, "fn");
+            const char* tstr = (tv != NULL) ? var_get_str(tv) : NULL;
+            if(tstr == NULL || strcmp(tstr, "message") != 0) continue;
+            if(fv == NULL || !fv->is_func) continue;
+            var_t* r = call_m_func(vm, worker, fv, cargs);
+            if(r != NULL) var_unref(r);
+            if(getenv("EWEB_WKDBG") != NULL && vm->propagating_err != NULL) {
+                var_t* em = get_obj(vm->propagating_err, "message");
+                var_t* ek = get_obj(vm->propagating_err, "stack");
+                fprintf(stderr, "[wkdbg] listener threw msg=%.200s stack=%.500s\n",
+                        (em != NULL && var_get_str(em)) ? var_get_str(em) : "?",
+                        (ek != NULL && var_get_str(ek)) ? var_get_str(ek) : "?");
+            }
+        }
+    }
     var_unref(cargs);
+    vm->gc.gc_defer--;
+}
+
+static var_t* worker_self_post(vm_t* vm, var_t* env, void* data) {
+    var_t* worker = (var_t*)data;
+    if(worker == NULL) return NULL;
+    worker_dispatch(vm, worker, js_arg(env, 0), false);
     return NULL;
 }
 static var_t* worker_noop(vm_t* vm, var_t* env, void* data) {
     (void)vm; (void)env; (void)data; return NULL;
 }
+/* self.addEventListener / self.removeEventListener inside the worker body. */
+static var_t* worker_self_addEventListener(vm_t* vm, var_t* env, void* data) {
+    var_t* worker = (var_t*)data;
+    if(worker != NULL)
+        worker_add_listener(vm, worker, "@@wslisteners", js_arg(env, 0), js_arg(env, 1));
+    return NULL;
+}
+static var_t* worker_self_removeEventListener(vm_t* vm, var_t* env, void* data) {
+    var_t* worker = (var_t*)data;
+    if(worker != NULL)
+        worker_remove_listener(vm, worker, "@@wslisteners", js_arg(env, 0), js_arg(env, 1));
+    return NULL;
+}
+/* self.onmessage accessor: reads/writes a dedicated worker-side slot so the
+ * worker body's `self.onmessage = fn` neither swallows nor clobbers the
+ * page's main-thread worker.onmessage handler. */
+static var_t* worker_self_onmessage_get(vm_t* vm, var_t* env, void* data) {
+    (void)env;
+    var_t* worker = (var_t*)data;
+    var_t* h = (worker != NULL) ? get_obj(worker, "@@wselfmsg") : NULL;
+    return (h != NULL) ? h : var_new_null(vm);
+}
+static var_t* worker_self_onmessage_set(vm_t* vm, var_t* env, void* data) {
+    var_t* worker = (var_t*)data;
+    if(worker == NULL) return NULL;
+    var_t* v = js_arg(env, 0);
+    vm->gc.gc_defer++;
+    var_add(worker, "@@wselfmsg", (v != NULL) ? v : var_new_null(vm));
+    vm->gc.gc_defer--;
+    return NULL;
+}
 #define WORKER_EVAL_RET "__$mario_worker_fn$__"
+/* During the synchronous boot `document` must behave like an UNBOUND
+ * identifier whose read throws - amap's isWorkerEnv() is
+ * `try{return document,!1}catch(t){return!0}`. Lifting the page's document
+ * member out of the root is not enough on its own: the stringified chunk
+ * factories are sloppy (the "use strict" directive lived on the outer UMD
+ * wrapper that was NOT stringified), and this engine's deliberate sloppy
+ * leniency turns an unbound READ into undefined instead of a ReferenceError,
+ * so the probe would sail through with DW=false. Park a throwing accessor on
+ * the root for the boot instead: every read resolves to the getter and
+ * throws, sloppy or strict, exactly like a real worker global. */
+static var_t* worker_doc_absent(vm_t* vm, var_t* env, void* data) {
+    (void)env; (void)data;
+    if(getenv("EWEB_WKDBG") != NULL)
+        fprintf(stderr, "[wkdbg] document getter fired\n");
+    vm_throw_type_native(vm, "ReferenceError", "document is not defined");
+    return NULL;
+}
 static void worker_boot(vm_t* vm, var_t* self) {
     var_t* srcv = get_obj(self, "@@wsrc");
-    if(srcv == NULL || var_get_str(srcv) == NULL) return;
-    mstr_t* w = mstr_new("(function(self,postMessage,importScripts){var onmessage;try{\n");
-    mstr_append(w, var_get_str(srcv));
-    mstr_append(w, "\n}catch(e){}\nreturn (typeof onmessage!=='undefined')?onmessage:null;})");
+    if(srcv == NULL || var_get_str(srcv) == NULL) {
+        /* Classic-URL worker (no blob source): fetch the script text over the
+         * blocking http_request hook, resolved against the page URL. baidu
+         * mapgl decodes every vector tile inside new Worker("/res/newui/
+         * worker_wasm_*.js"); without this fetch the worker never booted, no
+         * tile data was ever requested and the map stayed at its clear color.
+         * One synchronous RTT at first postMessage mirrors the browser's
+         * worker-script load before the first message is handled. */
+        var_t* urlv = get_obj(self, "url");
+        const char* url = (urlv != NULL) ? var_get_str(urlv) : NULL;
+        js_web_state* st = web_state(vm);
+        if(url != NULL && url[0] != 0 && st != NULL && st->cb.http_request != NULL) {
+            const char* base = "";
+            if(st->location != NULL) {
+                var_t* hv = get_obj(st->location, "href");
+                if(hv != NULL && var_get_str(hv) != NULL) base = var_get_str(hv);
+            }
+            char* abs = url_resolve2(base, url);
+            int status = 0; char* out_body = NULL; char* out_hdrs = NULL; int body_len = 0;
+            bool ok = st->cb.http_request(web_ctx(vm), "GET", abs, NULL, NULL,
+                                          &status, &out_body, &out_hdrs, &body_len);
+            if(getenv("EWEB_WKDBG") != NULL)
+                fprintf(stderr, "[wkdbg] fetch script %s ok=%d status=%d len=%d\n",
+                        abs ? abs : "?", ok ? 1 : 0, status, body_len);
+            if(ok && status == 200 && out_body != NULL) {
+                vm->gc.gc_defer++;
+                var_add(self, "@@wsrc", var_new_str(vm, out_body));
+                vm->gc.gc_defer--;
+                srcv = get_obj(self, "@@wsrc");
+            }
+            if(out_body != NULL) mario_free(out_body);
+            if(out_hdrs != NULL) mario_free(out_hdrs);
+            if(abs != NULL) mario_free(abs);
+        }
+        if(srcv == NULL || var_get_str(srcv) == NULL) return;
+    }
+    /* The blob shares the page VM, so browser globals leak into the "worker".
+     * For the synchronous boot, lift the page's document/window members out of
+     * the global root (restored after): document is replaced by a throwing
+     * accessor (see worker_doc_absent above) so amap's isWorkerEnv() probe
+     * sees a real ReferenceError even inside the sloppy chunk factories, and
+     * window stays reachable as a bare stub - the bundle reads
+     * window.movingDraw while assembling sharedChunk. */
+    mstr_t* w = mstr_new("(function(self,postMessage,importScripts){\"use strict\";var onmessage;try{\n");
+    /* In a real worker `document` is UNBOUND, so `typeof document` is the safe
+     * "undefined" probe (isBrowser() relies on it). The throwing accessor above
+     * makes document a bound accessor property, and typeof on an accessor
+     * invokes the getter - which would throw and abort the boot. Rewrite the
+     * typeof probe to a guaranteed-unbound name so it keeps its exact worker
+     * semantics; bare `document` reads still hit the accessor and throw. */
+    {
+        mstr_t* body = mstr_new("");
+        const char* s = var_get_str(srcv);
+        const char* pat = "typeof document";
+        const char* p;
+        while((p = strstr(s, pat)) != NULL) {
+            mstr_append_n(body, s, (uint32_t)(p - s));
+            mstr_append(body, "typeof __$mario_worker_no_doc$__");
+            s = p + strlen(pat);
+        }
+        mstr_append(body, s);
+        mstr_append(w, body->cstr);
+        mstr_free(body);
+    }
+    mstr_append(w, "\n}catch(e){self.__$mario_worker_err$__=e;}\n");
+    mstr_append(w, "return (self.onmessage&&typeof self.onmessage==='function')?self.onmessage:((typeof onmessage!=='undefined')?onmessage:null);})");
     mstr_t* code = mstr_new(WORKER_EVAL_RET " = (");
     mstr_append(code, w->cstr);
     mstr_append(code, "\n);");
@@ -6408,19 +7570,80 @@ static void worker_boot(vm_t* vm, var_t* self) {
     var_t* shim = var_new_obj_no_proto(vm, NULL, NULL);
     var_add(shim, "postMessage", var_new_native_func(vm, worker_self_post, (void*)var_ref(self)));
     var_add(shim, "close",       var_new_native_func(vm, worker_noop, NULL));
-    var_add(shim, "addEventListener",    var_new_native_func(vm, worker_noop, NULL));
-    var_add(shim, "removeEventListener", var_new_native_func(vm, worker_noop, NULL));
-    var_add(shim, "onmessage", var_new_null(vm));
+    var_add(shim, "addEventListener",
+            var_new_native_func(vm, worker_self_addEventListener, (void*)var_ref(self)));
+    var_add(shim, "removeEventListener",
+            var_new_native_func(vm, worker_self_removeEventListener, (void*)var_ref(self)));
+    /* self.onmessage must read/write the INSTANCE slot (see accessors above);
+     * a plain member here would swallow `self.onmessage = fn`. */
+    js_acc_on(vm, shim, "onmessage", worker_self_onmessage_get,
+              worker_self_onmessage_set, (void*)var_ref(self));
+    /* The bundle reaches worker globals through `self.` - the flydata combo
+     * request path runs `new self.Request(...)` + self.fetch, and the polyfill
+     * probes read self.Object / TextEncoder / TextDecoder / location.origin.
+     * A real dedicated worker owns all of these; mirror the page VM's same
+     * named globals onto the bare shim so those reads resolve. */
+    {
+        static const char* kMirror[] = {
+            "fetch", "Request", "Response", "Headers", "AbortController",
+            "TextEncoder", "TextDecoder", "Object", "location", "URL", "Blob",
+            "createImageBitmap", "Promise",
+            "setTimeout", "clearTimeout", "setInterval", "clearInterval",
+            "requestAnimationFrame", "cancelAnimationFrame",
+            "performance", "navigator"
+        };
+        for(size_t i = 0; i < sizeof(kMirror) / sizeof(kMirror[0]); ++i) {
+            var_t* g = var_find_own_member_var(vm->root, kMirror[i]);
+            if(g != NULL) var_add(shim, kMirror[i], var_ref(g));
+        }
+    }
     var_t* cargs = var_new_array(vm);
     var_array_add(cargs, shim);
     var_array_add(cargs, var_new_native_func(vm, worker_self_post, (void*)var_ref(self)));
     var_array_add(cargs, var_new_native_func(vm, worker_noop, NULL));
+    var_array_reverse(cargs); /* call_m_func expects the last arg at index 0 */
+    /* Lift the browser globals out of the root for the synchronous boot (see
+     * the isWorkerEnv note above). take transfers the member's reference to
+     * us; the restoring var_add hands it back to the new node. */
+    var_t* saved_doc = var_take_own_member(vm->root, "document");
+    js_acc_on(vm, vm->root, "document", worker_doc_absent, NULL, NULL);
+    var_t* saved_win = var_take_own_member(vm->root, "window");
+    var_t* win_stub = var_new_obj(vm, NULL, NULL, NULL);
+    if(win_stub != NULL) {
+        var_add(win_stub, "movingDraw", var_new_bool(vm, false));
+        var_add(vm->root, "window", win_stub);
+    }
     var_t* r = call_m_func(vm, shim, fn, cargs);
+    if(saved_win != NULL) var_add(vm->root, "window", saved_win);
+    else var_delete_own_member(vm->root, "window");
+    var_delete_own_member(vm->root, "document"); /* drop the throwing accessor */
+    if(saved_doc != NULL) var_add(vm->root, "document", saved_doc);
     var_add(self, "@@whandler", (r != NULL) ? r : var_new_null(vm));
     var_unref(cargs);
     var_unref(fn);
-    if(getenv("EWEB_WKDBG") != NULL)
+    if(getenv("EWEB_WKDBG") != NULL) {
         fprintf(stderr, "[wkdbg] booted handler=%d\n", (r != NULL && r->is_func) ? 1 : 0);
+        var_t* wsl = get_obj(self, "@@wslisteners");
+        var_t* wsm = get_obj(self, "@@wselfmsg");
+        fprintf(stderr, "[wkdbg] post-boot selfmsg=%d wslisteners=%d\n",
+                (wsm != NULL && wsm->is_func) ? 1 : 0,
+                wsl ? (int)var_array_size(wsl) : 0);
+        var_t* we = get_obj(shim, "__$mario_worker_err$__");
+        if(we != NULL && we->type != V_UNDEF && we->type != V_NULL) {
+            mstr_t* es = mstr_new("");
+            var_to_str(we, es);
+            fprintf(stderr, "[wkdbg] boot error: %.300s\n", es->cstr);
+            mstr_free(es);
+            var_t* wm = get_obj(we, "message");
+            var_t* ws = get_obj(we, "stack");
+            if(wm != NULL) fprintf(stderr, "[wkdbg] boot err msg: %.200s\n", var_get_str(wm));
+            if(ws != NULL) fprintf(stderr, "[wkdbg] boot err stack: %.600s\n", var_get_str(ws));
+        }
+        var_t* wh = get_obj(shim, "Wh");
+        fprintf(stderr, "[wkdbg] shim Wh=%d err=%d\n",
+                (wh != NULL && wh->type != V_UNDEF && wh->type != V_NULL) ? 1 : 0,
+                (we != NULL && we->type != V_UNDEF && we->type != V_NULL) ? 1 : 0);
+    }
 }
 static var_t* native_worker_postMessage(vm_t* vm, var_t* env, void* data) {
     (void)data;
@@ -6429,16 +7652,34 @@ static var_t* native_worker_postMessage(vm_t* vm, var_t* env, void* data) {
     if(get_obj(self, "@@wdead") != NULL) return NULL;
     if(get_obj(self, "@@whandler") == NULL) worker_boot(vm, self);
     var_t* h = get_obj(self, "@@whandler");
-    if(h == NULL || !h->is_func) return NULL;
-    var_t* msg = js_arg(env, 0);
-    var_t* ev = var_new_obj_no_proto(vm, NULL, NULL);
-    if(ev == NULL) return NULL;
-    var_add(ev, "data", (msg != NULL) ? var_ref(msg) : var_new_null(vm));
-    var_t* cargs = var_new_array(vm);
-    var_array_add(cargs, ev);
-    var_t* r = call_m_func(vm, self, h, cargs);
-    if(r != NULL) var_unref(r);
-    var_unref(cargs);
+    var_t* sm = get_obj(self, "@@wselfmsg");
+    /* A body that registers only via self.addEventListener has no bare
+     * handler; the worker-side listener registry still carries its hooks. */
+    bool have_fn = (h != NULL && h->is_func) || (sm != NULL && sm->is_func);
+    if(getenv("EWEB_WKDBG") != NULL) {
+        var_t* la = get_obj(self, "@@wslisteners");
+        fprintf(stderr, "[wkdbg] ->worker fn=%d listeners=%d\n",
+                have_fn ? 1 : 0, la ? (int)var_array_size(la) : 0);
+    }
+    if(!have_fn && get_obj(self, "@@wslisteners") == NULL) return NULL;
+    worker_dispatch(vm, self, js_arg(env, 0), true);
+    return NULL;
+}
+/* Main-thread Worker.addEventListener: amap's Actor listens for the worker's
+ * replies this way (target.addEventListener("message", this.gI)), so the
+ * registry must live on the instance worker_dispatch delivers to. */
+static var_t* native_worker_addEventListener(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    var_t* self = js_this(env);
+    if(self != NULL)
+        worker_add_listener(vm, self, "@@wlisteners", js_arg(env, 0), js_arg(env, 1));
+    return NULL;
+}
+static var_t* native_worker_removeEventListener(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    var_t* self = js_this(env);
+    if(self != NULL)
+        worker_remove_listener(vm, self, "@@wlisteners", js_arg(env, 0), js_arg(env, 1));
     return NULL;
 }
 static var_t* native_worker_terminate(vm_t* vm, var_t* env, void* data) {
@@ -7517,6 +8758,8 @@ bool js_register_web_natives(vm_t* vm, const js_web_callbacks_t* cb) {
     if(cls != NULL) {
         vm_reg_native(vm, cls, "text()", native_resp_text, bridge);
         vm_reg_native(vm, cls, "json()", native_resp_json, bridge);
+        vm_reg_native(vm, cls, "arrayBuffer()", native_resp_arrayBuffer, bridge);
+        vm_reg_native(vm, cls, "blob()", native_resp_blob, bridge);
         vm_reg_native(vm, cls, "clone()", native_resp_clone, bridge);
         js_acc_cls(vm, cls, "headers", native_resp_get_headers, NULL, bridge);
         js_acc_cls(vm, cls, "bodyUsed", native_resp_bodyused, NULL, bridge);
@@ -7541,6 +8784,23 @@ bool js_register_web_natives(vm_t* vm, const js_web_callbacks_t* cb) {
         vm_reg_native(vm, cls, "text()",            native_blob_text,  bridge);
         vm_reg_native(vm, cls, "slice(a, b)",       native_blob_slice, bridge);
     }
+    /* ImageBitmap + createImageBitmap: registered before the kWebIdl loop so
+     * the placeholder sweep keeps the real class. */
+    cls = vm_new_class(vm, CLS_IMAGEBITMAP);
+    if(cls != NULL) {
+        vm_reg_native(vm, cls, "close()", native_ib_close, bridge);
+        /* Tag the instance prototype so the GL texImage2D / 2D drawImage source
+         * resolvers recognise ImageBitmap (obj_class_name and
+         * js_web_imagebitmap_surface both read __class_name off the prototype).
+         * vm_new_class does not set it and tag_class is canvas-local; without
+         * the tag every baidu text-atlas texSubImage2D(ImageBitmap) resolved to
+         * class '' and the 4096 PNG8 glyph atlas stayed allocated-but-empty, so
+         * no place/road labels ever rendered. */
+        var_t* ibp = var_get_prototype(cls);
+        if(ibp != NULL) var_add(ibp, "__class_name", var_new_str(vm, CLS_IMAGEBITMAP));
+    }
+    vm_reg_static(vm, NULL, "createImageBitmap(source, options)",
+                  native_createImageBitmap, bridge);
     cls = vm_new_class(vm, CLS_FORMDATA);
     if(cls != NULL) {
         vm_reg_native(vm, cls, "constructor(f)",   native_fd_ctor,    bridge);
@@ -7567,12 +8827,12 @@ bool js_register_web_natives(vm_t* vm, const js_web_callbacks_t* cb) {
         var_t* subtle = var_new_obj_no_proto(vm, NULL, NULL);
         if(subtle != NULL) {
             vm_reg_native_on(vm, subtle, "digest(a, d)",         native_crypto_subtle_digest,      bridge);
-            vm_reg_native_on(vm, subtle, "encrypt(a, k, d)",     native_crypto_subtle_unsupported, bridge);
-            vm_reg_native_on(vm, subtle, "decrypt(a, k, d)",     native_crypto_subtle_unsupported, bridge);
-            vm_reg_native_on(vm, subtle, "sign(a, k, d)",        native_crypto_subtle_unsupported, bridge);
+            vm_reg_native_on(vm, subtle, "encrypt(a, k, d)",     native_crypto_subtle_encrypt,   bridge);
+            vm_reg_native_on(vm, subtle, "decrypt(a, k, d)",     native_crypto_subtle_decrypt,   bridge);
+            vm_reg_native_on(vm, subtle, "sign(a, k, d)",        native_crypto_subtle_sign,        bridge);
             vm_reg_native_on(vm, subtle, "verify(a, k, s, d)",   native_crypto_subtle_unsupported, bridge);
             vm_reg_native_on(vm, subtle, "generateKey(a, e, u)", native_crypto_subtle_unsupported, bridge);
-            vm_reg_native_on(vm, subtle, "importKey(f, k, a, e, u)", native_crypto_subtle_unsupported, bridge);
+            vm_reg_native_on(vm, subtle, "importKey(f, k, a, e, u)", native_crypto_subtle_importKey, bridge);
             vm_reg_native_on(vm, subtle, "exportKey(f, k)",      native_crypto_subtle_unsupported, bridge);
             vm_reg_native_on(vm, subtle, "deriveBits(a, k, l)",  native_crypto_subtle_unsupported, bridge);
             vm_reg_native_on(vm, subtle, "deriveKey(a, k, d, e, u)", native_crypto_subtle_unsupported, bridge);
@@ -7658,9 +8918,9 @@ bool js_register_web_natives(vm_t* vm, const js_web_callbacks_t* cb) {
     if(cls != NULL) {
         vm_reg_native(vm, cls, "constructor(u, o)",     native_worker_ctor, bridge);
         vm_reg_native(vm, cls, "postMessage(m, t)",     native_worker_postMessage, bridge);
-        vm_reg_native(vm, cls, "terminate()",           native_worker_terminate,  bridge);
-        vm_reg_native(vm, cls, "addEventListener(t, f)",    native_ws_noop, bridge);
-        vm_reg_native(vm, cls, "removeEventListener(t, f)", native_ws_noop, bridge);
+        vm_reg_native(vm, cls, "terminate()",           native_worker_terminate, bridge);
+        vm_reg_native(vm, cls, "addEventListener(t, f)",    native_worker_addEventListener, bridge);
+        vm_reg_native(vm, cls, "removeEventListener(t, f)", native_worker_removeEventListener, bridge);
     }
 
     /* ---- visualViewport: live width/height reuse the window inner metrics;

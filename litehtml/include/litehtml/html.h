@@ -89,6 +89,13 @@ namespace litehtml
 											const litehtml::web_color& color,
 											const float* pts, const int* counts, int nsubs)
 		{ (void)hdc; (void)pos; (void)color; (void)pts; (void)counts; (void)nsubs; }
+		/* Paint a <canvas> element's live backing store into its box, in the
+		 * element's own paint order (below positioned overlays). `pos` is the
+		 * device-space border box; containers without canvas support ignore
+		 * it and the box stays empty. */
+		virtual void				draw_canvas(litehtml::uint_ptr hdc, const litehtml::element* el,
+											const litehtml::position& pos, const litehtml::position* clip)
+		{ (void)hdc; (void)el; (void)pos; (void)clip; }
 	};
 
 	void trim(tstring &s);

@@ -54,6 +54,12 @@ public:
                             const litehtml::position& pos, const litehtml::position* clip) {
         (void)url; (void)hdc; (void)pos; (void)clip;
     }
+    /* Paint a live <canvas> backing store into the element's box on the given
+     * device surface, src-over blended. Default: nothing. */
+    virtual void drawCanvas(litehtml::uint_ptr hdc, const litehtml::element* el,
+                            const litehtml::position& pos, const litehtml::position* clip) {
+        (void)hdc; (void)el; (void)pos; (void)clip;
+    }
     virtual void loadCSS(const std::string& url) = 0;
     /* Record a <link rel=stylesheet> media attribute against its resolved URL
      * so a sheet whose media never matches can be dropped when it lands. */
@@ -105,6 +111,8 @@ public:
     virtual void                       draw_svg(litehtml::uint_ptr hdc, const litehtml::position& pos,
                                                 const litehtml::web_color& color,
                                                 const float* pts, const int* counts, int nsubs) override;
+    virtual void                       draw_canvas(litehtml::uint_ptr hdc, const litehtml::element* el,
+                                                const litehtml::position& pos, const litehtml::position* clip) override;
     virtual void                       push_paint_transform(const float m[6]) override;
     virtual void                       pop_paint_transform() override;
 
@@ -191,6 +199,11 @@ public:
     static const std::string           getFullURL(const eweb_port_t* port,
                                                   const std::string& src,
                                                   const std::string& baseurl);
+    /* Decode a data: URL payload (base64 or percent-encoded) into a malloc'd
+     * byte buffer; NULL when the URL is not a well-formed data: URL. Shared
+     * with the fetch bridge so fetch("data:...") resolves without network. */
+    static uint8_t*                    decodeDataURL(const std::string& url,
+                                                     int* out_size);
 
     /* Build abort: once set, the hottest litehtml callbacks (text_width,
      * create_element, load_image) short-circuit so an in-flight

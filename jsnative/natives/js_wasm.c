@@ -54,6 +54,17 @@ typedef struct {
     EaStore* store;
     WasiCtx* wasi;                 /* lazily created on first wasi_snapshot import */
     bool     wasi_init_failed;
+    /* Class prototypes captured at registration. Resolving them by global name
+     * at use time proved unsafe: on baidu mapgl the runtime vm_load_node lookup
+     * returned a DIFFERENT "Instance" binding than the registered class (its
+     * prototype had no `exports` accessor), so instance.exports read as an empty
+     * object and every worker-side wasm export call died ("can not find function
+     * '_get_feature_points_address' on object{}"). The bridge owns its protos. */
+    var_t*   module_proto;
+    var_t*   instance_proto;
+    var_t*   memory_proto;
+    var_t*   table_proto;
+    var_t*   global_proto;
 } WasmState;
 
 static void wasm_state_free(void* p) {
@@ -61,6 +72,14 @@ static void wasm_state_free(void* p) {
     if(st == NULL) return;
     if(st->wasi != NULL) ea_wasi_ctx_free(st->wasi);
     if(st->store != NULL) ea_store_free(st->store);
+    /* Symmetric release of the captured prototypes (each was var_ref'd at
+     * registration so a page overwrite of WebAssembly.Instance cannot pull
+     * the only owning ref out from under the bridge). */
+    if(st->module_proto != NULL) var_unref(st->module_proto);
+    if(st->instance_proto != NULL) var_unref(st->instance_proto);
+    if(st->memory_proto != NULL) var_unref(st->memory_proto);
+    if(st->table_proto != NULL) var_unref(st->table_proto);
+    if(st->global_proto != NULL) var_unref(st->global_proto);
     mario_free(st);
 }
 
@@ -114,6 +133,17 @@ static bool wasm_is_kind(var_t* v, const char* kind) {
 }
 
 static var_t* wasm_class_proto(vm_t* vm, const char* clsname) {
+    /* Prefer the registration-time capture over a live name lookup (see the
+     * WasmState proto fields): a shadowing scope binding must not redirect
+     * bridge-internal instances to a foreign prototype. */
+    WasmState* st = wasm_state(vm);
+    if(st != NULL && clsname != NULL) {
+        if(strcmp(clsname, WASM_CLS_MODULE) == 0 && st->module_proto != NULL) return st->module_proto;
+        if(strcmp(clsname, WASM_CLS_INSTANCE) == 0 && st->instance_proto != NULL) return st->instance_proto;
+        if(strcmp(clsname, WASM_CLS_MEMORY) == 0 && st->memory_proto != NULL) return st->memory_proto;
+        if(strcmp(clsname, WASM_CLS_TABLE) == 0 && st->table_proto != NULL) return st->table_proto;
+        if(strcmp(clsname, WASM_CLS_GLOBAL) == 0 && st->global_proto != NULL) return st->global_proto;
+    }
     node_t* cn = vm_load_node(vm, clsname, false);
     var_t* cls = (cn != NULL) ? cn->var : NULL;
     return (cls != NULL) ? var_get_prototype(cls) : NULL;
@@ -121,6 +151,13 @@ static var_t* wasm_class_proto(vm_t* vm, const char* clsname) {
 
 static var_t* wasm_bare_obj(vm_t* vm, const char* clsname) {
     var_t* proto = (clsname != NULL) ? wasm_class_proto(vm, clsname) : NULL;
+    if(getenv("EWEB_WKDBG") != NULL && clsname != NULL && strcmp(clsname, "Instance") == 0) {
+        node_t* cn = vm_load_node(vm, clsname, false);
+        fprintf(stderr, "[wkdbg] bare Instance cls=%p proto=%p acc=%p\n",
+                (cn != NULL) ? (void*)cn->var : NULL,
+                (void*)proto,
+                (proto != NULL) ? (void*)var_find_own_member_var(proto, "exports") : NULL);
+    }
     return var_new_obj(vm, proto, NULL, NULL);
 }
 
@@ -241,6 +278,7 @@ struct WasmFuncData {
     EaInstance* inst;
     uint32_t    func_idx;
     EaFuncType* type;
+    int         is_append_line;   /* diagnostic: _append_line_data export */
 };
 
 static void wasm_func_destroy(void* p) {
@@ -267,8 +305,48 @@ static var_t* wasm_exported_call(vm_t* vm, var_t* env, void* data) {
     WVal results[64];
     memset(results, 0, sizeof(results));
     EaTrap trap = TRAP_NONE;
+    /* diagnostic: snapshot memory + args around _append_line_data so the
+     * exact call can be replayed offline (JIT vs interp vs reference). */
+    int wd_idx = -1;
+    static int wd_n = 0;
+    const char* wd_path = d->is_append_line ? getenv("EWEB_WASMDUMP") : NULL;
+    EaMemInst* wd_mem = (d->inst->n_memories > 0) ? d->inst->memories[0] : NULL;
+    if(wd_path != NULL && wd_mem != NULL && wd_n < 20) {
+        wd_idx = wd_n++;
+        char fn[512]; FILE* f;
+        snprintf(fn, sizeof(fn), "%s_%03d.args", wd_path, wd_idx);
+        f = fopen(fn, "w");
+        if(f != NULL) {
+            for(uint32_t i = 0; i < np; i++) fprintf(f, "%d\n", (int32_t)args[i].i32);
+            fclose(f);
+        }
+        snprintf(fn, sizeof(fn), "%s_%03d.pre", wd_path, wd_idx);
+        f = fopen(fn, "wb");
+        if(f != NULL) { fwrite(wd_mem->base, 1, (size_t)wd_mem->size, f); fclose(f); }
+        snprintf(fn, sizeof(fn), "%s_%03d.globals", wd_path, wd_idx);
+        f = fopen(fn, "w");
+        if(f != NULL) {
+            for(uint32_t i = 0; i < d->inst->n_globals; i++) {
+                WVal* gv = d->inst->globals[i];
+                fprintf(f, "%llu\n", (unsigned long long)(gv ? gv->i64 : 0));
+            }
+            fclose(f);
+        }
+        fprintf(stderr, "[wasmd] call %d np=%u mem=%llu ng=%u\n",
+                wd_idx, np, (unsigned long long)wd_mem->size, d->inst->n_globals);
+    }
     int rc = ea_instance_invoke(d->store, d->inst, d->func_idx, args, results, &trap);
+    if(wd_idx >= 0 && wd_mem != NULL) {
+        char fn[512];
+        snprintf(fn, sizeof(fn), "%s_%03d.post", wd_path, wd_idx);
+        FILE* f = fopen(fn, "wb");
+        if(f != NULL) { fwrite(wd_mem->base, 1, (size_t)wd_mem->size, f); fclose(f); }
+    }
     if(rc != 0) {
+        if(getenv("EWEB_WKDBG") != NULL)
+            fprintf(stderr, "[wkdbg] wasm call trap func=%u rc=%d trap=%d msg=%s\n",
+                    (unsigned)d->func_idx, rc, (int)trap,
+                    ea_trap_msg(trap != TRAP_NONE ? trap : TRAP_HOST));
         if(vm != NULL && vm->propagating_err != NULL)
             return NULL;   /* a host JS import threw; keep it propagating */
         vm_throw_type_native(vm, WASM_CLS_RE, "%s",
@@ -287,6 +365,16 @@ static var_t* wasm_fn_wrap(vm_t* vm, EaFuncInst* fi) {
     d->inst = fi->inst;
     d->func_idx = fi->func_idx;
     d->type = fi->type;
+    d->is_append_line = 0;
+    if(fi->inst != NULL && fi->inst->module != NULL) {
+        EaModule* mo = fi->inst->module;
+        for(uint32_t i = 0; i < mo->n_exports; ++i) {
+            EaExport* ex = &mo->exports[i];
+            if(ex->kind == EAK_FUNC && ex->idx == fi->func_idx &&
+               ex->name_len == 17 && memcmp(ex->name, "_append_line_data", 17) == 0)
+                d->is_append_line = 1;
+        }
+    }
     var_t* f = var_new_native_func(vm, wasm_exported_call, d);
     if(f == NULL) { mario_free(d); return var_new_null(vm); }
     f->on_destroy = wasm_func_destroy;
@@ -311,8 +399,13 @@ static bool wasm_compile_module(vm_t* vm, WasmState* st, const uint8_t* bytes,
         return false;
     }
     if(err != NULL) free(err);
-    if(getenv("EA_NO_JIT") == NULL)
+    if(getenv("EA_NO_JIT") == NULL &&
+       !(getenv("EA_NO_JIT_BIG") != NULL && len > 20000))
         ea_jit_compile_module(m);
+    if(getenv("EA_NO_JIT_BIG") != NULL)
+        fprintf(stderr, "[wasmc] len=%u jit=%d\n", len,
+                (getenv("EA_NO_JIT") == NULL &&
+                 !(getenv("EA_NO_JIT_BIG") != NULL && len > 20000)));
     *out = m;
     return true;
 }
@@ -766,6 +859,8 @@ typedef struct WasmImport {
     EaMemInst**   mems;
     WVal**        globals;
     EaGlobal*     globals_def;
+    WVal**        owned_globals;  /* coerced plain-value import slots (freed here) */
+    uint32_t      n_owned;
     WasmImportSlot* slots;
     EaInstance*   registered;     /* the synthetic EaInstance we register */
     uint32_t      n_funcs, n_tables, n_mems, n_globals, n_exports, n_buf;
@@ -792,6 +887,8 @@ static void wasm_import_free(WasmImport* im) {
     mario_free(im->mems);
     mario_free(im->globals);
     mario_free(im->globals_def);
+    for(uint32_t i = 0; i < im->n_owned; i++) mario_free(im->owned_globals[i]);
+    mario_free(im->owned_globals);
     mario_free(im->slots);
     if(im->registered != NULL) mario_free(im->registered);
     mario_free(im->name);
@@ -875,10 +972,32 @@ static bool wasm_collect_import(vm_t* vm, WasmImport* im, EaImport* in,
     case EAK_GLOBAL: {
         var_t* gd = (v != NULL && wasm_is_kind(v, "global")) ? v : NULL;
         WasmGlobalData* gdata = (gd != NULL) ? (WasmGlobalData*)gd->value : NULL;
-        if(gdata == NULL || gdata->slot == NULL) { *err = "global import requires a WebAssembly.Global"; return false; }
-        im->globals[im->n_globals] = gdata->slot;
-        im->globals_def[im->n_globals].type = gdata->type;
-        im->globals_def[im->n_globals].mutable_ = gdata->mut;
+        WVal* slot = NULL;
+        EaValType gt; bool gmut;
+        if(gdata != NULL && gdata->slot != NULL) {
+            slot = gdata->slot; gt = gdata->type; gmut = gdata->mut;
+        } else {
+            /* Plain-value import: the JS API coerces a non-Global value to the
+             * declared type (ToWebAssemblyValue) instead of rejecting it -
+             * Emscripten's wasm glue passes global:{NaN:NaN,Infinity:Infinity}
+             * as bare numbers (baidu mapgl's vector-tile decoder); requiring a
+             * WebAssembly.Global here LinkError'd every tile decode. The
+             * coerced slot is immutable and owned by the import bridge. */
+            gt = in->global.type; gmut = false;
+            if(gt == VT_FUNCREF) { *err = "global import requires a WebAssembly.Global"; return false; }
+            slot = (WVal*)mario_malloc(sizeof(WVal));
+            if(slot == NULL) { *err = "out of memory"; return false; }
+            wasm_js_to_val(vm, v, gt, slot);
+            WVal** og = (WVal**)mario_realloc(im->owned_globals,
+                                             im->n_owned * (uint32_t)sizeof(WVal*),
+                                             (im->n_owned + 1) * (uint32_t)sizeof(WVal*));
+            if(og == NULL) { mario_free(slot); *err = "out of memory"; return false; }
+            im->owned_globals = og;
+            im->owned_globals[im->n_owned++] = slot;
+        }
+        im->globals[im->n_globals] = slot;
+        im->globals_def[im->n_globals].type = gt;
+        im->globals_def[im->n_globals].mutable_ = gmut;
         im->exports[im->n_exports].name = wasm_strdup(in->name);
         im->exports[im->n_exports].name_len = (uint32_t)strlen(in->name);
         im->exports[im->n_exports].kind = EAK_GLOBAL;
@@ -912,6 +1031,8 @@ static void wasm_build_exports(vm_t* vm, WasmInstance* w, var_t* exp) {
             d->inst = inst;
             d->func_idx = ex->idx;
             d->type = fi->type;
+            d->is_append_line = (ex->name_len == 17 &&
+                                 memcmp(ex->name, "_append_line_data", 17) == 0);
             v = var_new_native_func(vm, wasm_exported_call, d);
             if(v == NULL) { mario_free(d); continue; }
             v->on_destroy = wasm_func_destroy;
@@ -963,6 +1084,23 @@ static void wasm_build_exports(vm_t* vm, WasmInstance* w, var_t* exp) {
         }
         if(v != NULL)
             var_add(exp, ex->name, v);
+    }
+    if(getenv("EWEB_WKDBG") != NULL) {
+        uint32_t total = 0, shown = 0; char names[160]; names[0] = 0; size_t off = 0;
+        if(exp->children.buckets != NULL) {
+            for(uint32_t b = 0; b < exp->children.capacity; ++b)
+                for(hash_entry_t* e = exp->children.buckets[b]; e != NULL; e = e->next) {
+                    if(e->key == NULL) continue;
+                    total++;
+                    if(shown < 4) {
+                        off += (size_t)snprintf(names + off, sizeof(names) - off, "%s%s",
+                                                shown ? "," : "", e->key);
+                        shown++;
+                    }
+                }
+        }
+        fprintf(stderr, "[wkdbg] build_exports mod=%u added=%u names=%s\n",
+                (unsigned)m->n_exports, (unsigned)total, names);
     }
 }
 
@@ -1143,6 +1281,11 @@ static var_t* native_Instance_get_exports(vm_t* vm, var_t* env, void* data) {
     var_t* self = js_this(env);
     if(self == NULL) return var_new_obj_no_proto(vm, NULL, NULL);
     var_t* e = get_obj(self, WASM_EXPORTS_KEY);
+    if(getenv("EWEB_WKDBG") != NULL)
+        fprintf(stderr, "[wkdbg] get_exports self=%p e=%p members=%u\n",
+                (void*)self, (void*)e,
+                (e != NULL && e->children.buckets != NULL)
+                    ? (unsigned)hash_map_size(&e->children) : 0u);
     return (e != NULL) ? e : var_new_obj_no_proto(vm, NULL, NULL);
 }
 
@@ -1245,6 +1388,8 @@ static var_t* native_instantiate(vm_t* vm, var_t* env, void* data) {
     if(ref == NULL) return var_new_null(vm);
 
     var_t* iv = wasm_make_instance(vm, ref, import_obj);
+    if(getenv("EWEB_WKDBG") != NULL)
+        fprintf(stderr, "[wkdbg] wasm instantiate iv=%d\n", iv != NULL);
     if(iv == NULL) {
         if(owns_mv) var_unref(mv);
         return var_new_null(vm);
@@ -1254,7 +1399,13 @@ static var_t* native_instantiate(vm_t* vm, var_t* env, void* data) {
     var_add(pair, "module", mv);
     var_add(pair, "instance", iv);
     var_t* p = wasm_promise(vm, "resolve", pair);
-    var_unref(pair);   /* pair + its children released; promise adopts them */
+    /* No var_unref(pair) here: var_new births at refs=0 (caller ownership is
+     * uncounted), and wasm_promise's args array already took+dropped the only
+     * transfer ref. Promise.resolve's pd->value and the @@keep anchor each own
+     * a counted ref; an extra unref undercounted them to a single shared ref,
+     * so the drain's @@keep rebuild (var_remove_all -> node_free -> var_unref)
+     * freed pair mid-drain and the .then callback read a recycled V_UNDEF body
+     * ("Cannot read properties of undefined (reading 'exports')"). */
     return p;
 }
 
@@ -1346,6 +1497,12 @@ bool js_register_wasm_natives(vm_t* vm) {
 
     vm_reg_native(vm, inst_cls, "constructor(module, imports)", native_Instance_Constructor, NULL);
     js_acc_cls(vm, inst_cls, "exports", native_Instance_get_exports, NULL, NULL);
+    if(getenv("EWEB_WKDBG") != NULL) {
+        var_t* ip = var_get_prototype(inst_cls);
+        fprintf(stderr, "[wkdbg] reg Instance cls=%p proto=%p acc=%p\n",
+                (void*)inst_cls, (void*)ip,
+                (ip != NULL) ? (void*)var_find_own_member_var(ip, "exports") : NULL);
+    }
 
     vm_reg_native(vm, mem_cls, "constructor(descriptor)", native_Memory_constructor, NULL);
     js_acc_cls(vm, mem_cls, "buffer", native_Memory_get_buffer, NULL, NULL);
@@ -1360,6 +1517,21 @@ bool js_register_wasm_natives(vm_t* vm) {
     vm_reg_native(vm, glo_cls, "constructor(descriptor, value)", native_Global_Constructor, NULL);
     js_acc_cls(vm, glo_cls, "value", native_Global_get_value, native_Global_set_value, NULL);
     vm_reg_native(vm, glo_cls, "valueOf()", native_Global_valueOf, NULL);
+
+    /* Capture the prototypes while the registration bindings are still the
+     * authoritative ones (see WasmState proto fields). var_ref each: a bare
+     * borrow would dangle if page JS overwrites WebAssembly.Instance and the
+     * class var loses its last owning ref; wasm_state_free unrefs symmetrically. */
+    st->module_proto   = var_get_prototype(mod_cls);
+    st->instance_proto = var_get_prototype(inst_cls);
+    st->memory_proto   = var_get_prototype(mem_cls);
+    st->table_proto    = var_get_prototype(tab_cls);
+    st->global_proto   = var_get_prototype(glo_cls);
+    if(st->module_proto != NULL) var_ref(st->module_proto);
+    if(st->instance_proto != NULL) var_ref(st->instance_proto);
+    if(st->memory_proto != NULL) var_ref(st->memory_proto);
+    if(st->table_proto != NULL) var_ref(st->table_proto);
+    if(st->global_proto != NULL) var_ref(st->global_proto);
 
     vm_reg_native_on(vm, ns, "validate(bytes)", native_validate, NULL);
     vm_reg_native_on(vm, ns, "compile(bytes)", native_compile, NULL);

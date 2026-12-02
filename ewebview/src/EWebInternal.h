@@ -589,6 +589,11 @@ public:
     /* Fire "load"/"error" on the dynamic <script> element of slot i so
      * webpack's d.l chunk loader settles (see m_jsScriptEls). */
     void jsFireScriptElEvent(size_t i, const char* type);
+    /* Fire the queued "load" events of javascript:/data:/about:blank iframes
+     * (see m_jsIframeLoadEls). The container only loads http(s) frames, so a
+     * size-watcher shim's `iframe.onload` (amap watchSize) would never run
+     * without this dispatch. */
+    void jsFlushIframeLoadEvents();
     /* Record a dynamically-inserted <link rel=stylesheet> (url -> element) so
      * its load/error event can be fired when the sheet fetch settles. Rspack's
      * miniCss chunk loader parks the chunk promise on link.onload/onerror;
@@ -811,17 +816,29 @@ public:
     /* Synchronous XHR/fetch backend: performs one blocking request on the
      * engine thread (direct port->net.request call, never the download task
      * queue). out_body/out_headers are mario_malloc'd; false = network
-     * error. Redirects are followed here, cookies scoped per hop. */
+     * error. Redirects are followed here, cookies scoped per hop.
+     * out_body_len (when non-NULL) receives the body byte length including
+     * embedded NULs, so binary responses survive the bridge intact. */
     static bool  jsWebRequest(void* ctx, const char* method, const char* url,
                               const char* headers, const char* body,
-                              int* status, char** out_body, char** out_headers);
+                              int* status, char** out_body, char** out_headers,
+                              int* out_body_len);
     /* Thread-safe core of jsWebRequest: same redirect/cookie handling but the
      * document base URL is passed in (workers have no script context) and the
      * outputs are plain malloc'd (mario's allocator is engine-thread only). */
     static bool  jsWebRequestRaw(const eweb_port_t* port, const char* method,
                                  const std::string& url, const char* headers,
                                  const char* body, const std::string& base_url,
-                                 int* status, char** out_body, char** out_headers);
+                                 int* status, char** out_body, char** out_headers,
+                                 int* out_body_len);
+    /* createImageBitmap decode hook: port image.decode + optional vertical
+     * mirror; the surface is released through jsWebImageFree. */
+    static void* jsWebImageDecode(void* ctx, const uint8_t* data, int size,
+                                  int flip_y, int* w, int* h);
+    static void  jsWebImageFree(void* ctx, void* bitmap);
+    /* createImageBitmap(img) source: dims of the container-owned surface
+     * from jsCanvasBitmapFromElement (borrowed, never freed). */
+    static void  jsWebBitmapDims(void* ctx, void* bitmap, int* w, int* h);
     /* ES module loader hooks (mario `_resolve_m_func` / `_load_m_func`): a
      * static `import` / dynamic `import()` in a running script canonicalises
      * its specifier to an absolute URL against the importing module (falling
@@ -879,8 +896,15 @@ public:
      * ImageData bitmaps) through set_pixel/get_pixel, so the glue must tell
      * them apart before casting. */
     bool isJsCanvas(void* h) const;
+    /* True when any live canvas is driven by a software WebGL context: its
+     * per-frame rasterization runs INSIDE JS callbacks and legitimately needs
+     * the long run budget (see jsVmEnter). */
+    bool jsWebGlActive() const;
     void freeCanvases();
-    void compositeCanvases(eweb_surface_t* g, int ox, int oy);
+    /* Paint one live canvas backing store into its element box (device space),
+     * src-over blended, from html_tag::draw via the container. */
+    void drawCanvas(litehtml::uint_ptr hdc, const litehtml::element* el,
+                    const litehtml::position& pos, const litehtml::position* clip);
     static void* jsCanvasCreate(void* ctx, const char* id, int w, int h);
     static void* jsCanvasBitmapFromElement(void* ctx, void* el);
 
@@ -1102,6 +1126,20 @@ public:
      * deps never resolve, stalling hydration (rokid.com's Header). Validate
      * with jsElIsLive before use: the node may have been removed. */
     std::vector<void*>          m_jsScriptEls;
+    /* Split CDN combo group range per slot (-1 = not a split combo part).
+     * A combo is ONE <script> in the page: its load must fire only after
+     * EVERY part ran, not after part 0 (amap's Next Script onLoad runs
+     * __initAES__ which constructs the plugin classes the later parts
+     * define - firing early left them undefined and killed AES init). */
+    std::vector<int>            m_jsScriptComboBase;
+    std::vector<int>            m_jsScriptComboEnd;
+    /* <iframe> elements whose FIRST src assignment was a non-network scheme
+     * (javascript:/data:/about:blank). load_iframe drops those payloads, so
+     * their "load" event is queued here and fired asynchronously by
+     * jsFlushIframeLoadEvents - the size-watcher recovery chain (amap
+     * watchSize: iframe.onload -> contentWindow.onresize) parks on it.
+     * Validate with jsElIsLive before use. */
+    std::vector<void*>          m_jsIframeLoadEls;
     /* url -> element for dynamically-inserted <link rel=stylesheet> (see
      * jsNoteDynamicStylesheet). The sheet's load/error event is fired when the
      * fetch settles so Rspack's miniCss chunk loader (link.onload = resolve)
@@ -1186,6 +1224,11 @@ public:
     bool                        m_jsInScript;
     uint64_t                    m_jsEnterAt;
     uint64_t                    m_jsRunDeadline;  /* wall clock at which the step hook cuts this run */
+    bool                        m_jsRunLong;      /* this run was granted a >live budget (spin detector armed) */
+    uint32_t                    m_jsSpinPc;       /* spin detector: pc anchor of the current tight-loop window */
+    uint64_t                    m_jsSpinAt;       /* spin detector: wall clock when the anchor was (re)set */
+    unsigned long               m_jsSpinGl;       /* spin detector: GL work sequence at the anchor */
+    int                         m_jsSpinCuts;     /* per-page spin cuts so far (cap lets a true long loop run) */
     uint64_t                    m_jsSkeletonProbeAt;   /* last jsSkeletonProbeCached() evaluation, 0 = never */
     bool                        m_jsSkeletonProbeVal;  /* cached result of the above */
     uint64_t                    m_jsSkeletonAnyProbeAt;  /* last jsSkeletonAnyProbeCached() evaluation, 0 = never */

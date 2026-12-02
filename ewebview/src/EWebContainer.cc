@@ -298,6 +298,11 @@ static bool is_redirect_status(int status)
 
 } /* anonymous namespace */
 
+uint8_t* EWebContainer::decodeDataURL(const std::string& url, int* out_size)
+{
+    return decode_data_url(url, out_size);
+}
+
 /* Non-zero winding scanline fill over all subpaths at once (icon-font paths
  * rely on winding, not parity, for their counters). Geometry is in LOGICAL
  * space - fill_rect scales it to the target's device pixels; spans are
@@ -1392,6 +1397,14 @@ void EWebContainer::draw_iframe(litehtml::uint_ptr hdc, const litehtml::tchar_t*
     if(full_url.empty())
         return;
     m_host->drawIframe(full_url, hdc, pos, clip);
+}
+
+void EWebContainer::draw_canvas(litehtml::uint_ptr hdc, const litehtml::element* el,
+                                const litehtml::position& pos, const litehtml::position* clip)
+{
+    if(el == NULL || m_host == NULL)
+        return;
+    m_host->drawCanvas(hdc, el, pos, clip);
 }
 
 void EWebContainer::setDeferImageLoad(bool defer)

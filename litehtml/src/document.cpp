@@ -454,7 +454,7 @@ litehtml::document::ptr litehtml::document::createFromUTF8(const char* str, lite
 	return doc;
 }
 
-void litehtml::document::create_fragment(const tchar_t* html, elements_vector& out)
+void litehtml::document::create_fragment(const tchar_t* html, elements_vector& out, const tchar_t* context_tag)
 {
 	if(!html || !html[0])
 	{
@@ -480,6 +480,35 @@ void litehtml::document::create_fragment(const tchar_t* html, elements_vector& o
 	GumboOptions frag_opts = kGumboDefaultOptions;
 	frag_opts.fragment_context = GUMBO_TAG_BODY;
 	frag_opts.fragment_namespace = GUMBO_NAMESPACE_HTML;
+	/* HTML fragment parsing algorithm: the tokenizer state follows the CONTEXT
+	 * element, not a fixed body. script.innerHTML must lex as script data and
+	 * style/title/textarea as rawtext/RCDATA - parsing a JS body as body markup
+	 * drops everything that is not a well-formed tag (amap's SSR next/script
+	 * rows set window.___onAPILoaded / _AMapSecurityConfig via
+	 * dangerouslySetInnerHTML; the body vanished to stray whitespace and the
+	 * JSAPI died with "Can not find callback"). gumbo's fragment_parser_init
+	 * already switches the lexer for these contexts. */
+	bool rawtext_ctx = false;
+	if(context_tag != nullptr && context_tag[0] != 0)
+	{
+		GumboTag ctx = gumbo_tag_enum(context_tag);
+		switch(ctx)
+		{
+			case GUMBO_TAG_SCRIPT:
+			case GUMBO_TAG_STYLE:
+			case GUMBO_TAG_XMP:
+			case GUMBO_TAG_IFRAME:
+			case GUMBO_TAG_NOEMBED:
+			case GUMBO_TAG_NOFRAMES:
+			case GUMBO_TAG_TITLE:
+			case GUMBO_TAG_TEXTAREA:
+				frag_opts.fragment_context = ctx;
+				rawtext_ctx = true;
+				break;
+			default:
+				break;
+		}
+	}
 	GumboOutput* output = gumbo_parse_with_options(&frag_opts,
 								utf.c_str(), (uint32_t)utf.length());
 	if(!output)
@@ -497,6 +526,19 @@ void litehtml::document::create_fragment(const tchar_t* html, elements_vector& o
 		{
 			GumboNode* c = static_cast<GumboNode*>(kids->data[i]);
 			if(!c) continue;
+			/* In a rawtext context the text hangs off the fragment <html> root,
+			 * so create_node's parent-is-script/style rawtext guard never fires;
+			 * build the verbatim text node here (same el_text(rawtext) shape). */
+			if(rawtext_ctx && c->type == GUMBO_NODE_TEXT)
+			{
+				const char* tx = c->v.text.text;
+				if(tx && tx[0])
+				{
+					element::ptr text = litehtml_alloc<el_text>("el_text(rawtext)", tx, this);
+					if(text) out.push_back(text);
+				}
+				continue;
+			}
 			create_node(c, out, 0);
 		}
 	}

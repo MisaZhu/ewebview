@@ -1679,6 +1679,11 @@ void litehtml::html_tag::draw( uint_ptr hdc, int x, int y, const position* clip 
 
 	draw_background(hdc, x, y, clip);
 
+	/* <canvas> paints its live backing store here, in normal paint order, so
+	 * positioned UI overlays (z-index) land on top of the map bitmap. */
+	if(m_tag == _t("canvas"))
+		get_document()->container()->draw_canvas(hdc, this, pos, clip);
+
 	if(m_display == display_list_item && m_list_style_type != list_style_type_none)
 	{
 		if(m_overflow > overflow_visible)
@@ -7931,7 +7936,13 @@ int litehtml::html_tag::letter_spacing() const
 
 bool litehtml::html_tag::is_replaced() const
 {
-	return false;
+	/* <canvas> has no dedicated subclass but is a replaced element per HTML:
+	 * its bitmap is the content, so CSS width/height must apply. As a plain
+	 * inline non-replaced box the width/height declarations are ignored and
+	 * the empty element collapses to 0x0 (amap's map canvas never composited).
+	 * The intrinsic-size fallback in compute_styles reads the width/height
+	 * attributes, mirroring <img>. */
+	return m_tag == _t("canvas");
 }
 
 int litehtml::html_tag::finish_last_box(bool end_of_render)

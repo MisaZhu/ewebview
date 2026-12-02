@@ -82,6 +82,7 @@ BROWSER_NATIVE_OBJS = \
 	$(ARCH)/natives/js_web.o \
 	$(ARCH)/natives/js_canvas.o \
 	$(ARCH)/natives/js_glsl.o \
+	$(ARCH)/natives/js_glsl_jit_a64.o \
 	$(ARCH)/natives/js_webgl.o \
 	$(ARCH)/natives/js_wasm.o
 
@@ -119,6 +120,24 @@ VM_CFLAGS = $(patsubst $(SIZE_OPT),$(VM_OPT),$(CFLAGS))
 endif
 
 $(ARCH)/vm/%.o: $(MARIO_VM)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(VM_CFLAGS) -c $< -o $@
+
+# The software WebGL stack (GLSL interpreter + fragment rasterizer) is the
+# hottest code on canvas/map pages - a fullscreen post pass runs ~1M shader
+# evaluations per frame. Give these two objects the same speed-level override
+# as the VM core instead of the size-first default (-Oz keeps the interpreter's
+# small helpers out of line and roughly doubles per-fragment cost).
+$(ARCH)/natives/js_glsl.o: natives/js_glsl.c
+	@mkdir -p $(dir $@)
+	$(CC) $(VM_CFLAGS) -c $< -o $@
+# The aarch64 GLSL JIT reuses the easm instruction emitter; same speed-level
+# override as the interpreter (its compile driver is cold, the generated
+# code is what runs per fragment).
+$(ARCH)/natives/js_glsl_jit_a64.o: natives/js_glsl_jit_a64.c
+	@mkdir -p $(dir $@)
+	$(CC) $(VM_CFLAGS) -I ../easm/src -c $< -o $@
+$(ARCH)/natives/js_webgl.o: natives/js_webgl.c
 	@mkdir -p $(dir $@)
 	$(CC) $(VM_CFLAGS) -c $< -o $@
 

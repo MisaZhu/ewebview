@@ -59,6 +59,11 @@ public:
     eweb_surface_t*    bitmap() const { return m_bmp; }
     bool               valid()  const { return m_bmp != nullptr; }
 
+    /* Re-create the backing surface at new dims (canvas.width/height setter).
+     * Contents are cleared, matching the HTML spec's bitmap reset on resize.
+     * No-op when the dims are unchanged or the port cannot allocate. */
+    void resize(int w, int h);
+
     /* --- rects / lines --- */
     void fillRect(int x, int y, int w, int h, uint32_t color);
     void strokeRect(int x, int y, int w, int h, int lw, uint32_t color);
@@ -85,6 +90,19 @@ public:
     uint32_t getPixel(int x, int y) const;
     void     blit(eweb_surface_t* src, int sx, int sy, int sw, int sh,
                   int dx, int dy, int dw, int dh, uint8_t alpha);
+
+    /* Bulk row push (WebGL flush fast path): w consecutive 0xAARRGGBB pixels
+     * at logical (x,y), same coordinate space as setPixel. */
+    void setPixels(int x, int y, int w, const uint32_t* argb);
+
+    /* Deferred WebGL sync: the software GL context registers a hook here and
+     * every pixel READ (getPixel / composite blit / drawImage source) must
+     * call ensureSync() first so pending draws land before the read. */
+    void setSync(void (*fn)(void*), void* ud) { m_syncFn = fn; m_syncUd = ud; }
+    void ensureSync() const { if(m_syncFn != nullptr) m_syncFn(m_syncUd); }
+    /* A registered sync hook means a live software WebGL context drives this
+     * canvas (only js_webgl registers one); used to grant the long run budget. */
+    bool hasWebGl() const { return m_syncFn != nullptr; }
 
     /* --- text --- */
     void setFont(const char* family, int weight, int italic);
@@ -114,6 +132,8 @@ private:
     std::vector<FontEntry> m_fontCache;
     int             m_w;
     int             m_h;
+    void          (*m_syncFn)(void*) = nullptr;   /* deferred WebGL flush hook */
+    void*           m_syncUd = nullptr;
 };
 
 }

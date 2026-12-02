@@ -14,7 +14,9 @@
  *     float scalars; sufficient for arithmetic + comparison in this subset),
  *     mat2, mat3, mat4 (column-major), sampler2D (a texture-unit index)
  *   - qualifiers: attribute, varying, uniform, const (interface reflection),
- *     precision statements (parsed and ignored)
+ *     precision statements (parsed and ignored); global variables with
+ *     initializers (`float c=4000.0;`, const or bare) are evaluated once per
+ *     run before main() and readable from main() and user functions
  *   - constructors: float()/int()/bool()/vec2()/vec3()/vec4() with the standard
  *     GLSL "fill components left to right, scalar broadcasts" rule;
  *     matN() identity / scalar-diagonal / column-fill constructors
@@ -30,12 +32,20 @@
  *     reflect (scalar + vector forms), matrixCompMult, texture2D (real sampling
  *     when the caller supplies a glsl_sample_fn; vec4(0,0,0,1) stub otherwise)
  *   - statements: declaration (with optional initializer), assignment,
- *     expression statement, block, if/else, for, while, return, discard
+ *     expression statement, block, if/else, for, while, return, discard,
+ *     break, continue, prefix/postfix ++ -- (desugared to +=1 / -=1)
+ *   - arrays: fixed-size declarations and indexing (constant or dynamic).
+ *     Elements are desugared to per-element named variables "a[0]", "a[1]"...
+ *     so interface reflection and the caller's name-based getv/setv plumbing
+ *     carry them unchanged; whole-array arguments bind element-wise.
+ *   - user-defined functions: parameter lists (incl. array parameters),
+ *     return values, recursion (depth-capped); names may shadow builtins
+ *   - preprocessor: #define (object-like and function-like with argument
+ *     substitution), #if/#ifdef/#ifndef/#else/#elif/#endif
  *
  * Deliberately unsupported (compile fails honestly, GL reports COMPILE_STATUS
- * false): structs, arrays, user functions, #preprocessor. A shader needing
- * these simply does not compile - which is the correct WebGL behaviour, not a
- * crash.
+ * false): structs. A shader needing these simply does not compile - which is
+ * the correct WebGL behaviour, not a crash.
  */
 
 #ifndef MARIO_JS_GLSL_H
@@ -85,6 +95,13 @@ typedef void (*glsl_setvar_fn)(void* ud, const char* name, const glsl_val* v);
  * return 0 to fall back to the opaque-black stub. May be NULL (no sampling). */
 typedef int (*glsl_sample_fn)(void* ud, int unit, float s, float t, glsl_val* out);
 
+/* Tight-ABI texture fast path (native-JIT P2). Writes the four RGBA floats
+ * (already scaled to [0,1]) to out4 and returns 1 when it handled the sample
+ * itself (CLAMP_TO_EDGE + LINEAR, strictly interior texel block). Returns 0
+ * to let the caller fall back to the general glsl_sample_fn. May be NULL.
+ * Avoids the glsl_val copy / builtin dispatch of the general callback. */
+typedef int (*glsl_sample_fast_fn)(void* ud, int unit, float s, float t, float* out4);
+
 /* Compile GLSL `src` for `stage`. Returns an opaque shader, or NULL if the
  * source uses an unsupported construct / fails to parse (the honest "shader
  * did not compile" signal - the GL layer turns this into COMPILE_STATUS false).
@@ -102,6 +119,19 @@ const char* glsl_var_name(glsl_shader* s, int kind, int i);
  * whether it is a sampler. Lets the GL layer size uniform storage correctly. */
 int         glsl_var_mat(glsl_shader* s, int kind, int i);
 int         glsl_var_sampler(glsl_shader* s, int kind, int i);
+/* Scalar/vector component count of the i-th interface variable (1..4; 0 for
+ * matrices/samplers or an out-of-range index). Lets the GL layer report the
+ * exact GL type enum in getActiveAttrib / getActiveUniform. */
+int         glsl_var_ncomp(glsl_shader* s, int kind, int i);
+
+/* Solid-color fragment detection (performance fast path). When a fragment
+ * shader's main() only assigns a vec4 UNIFORM to gl_FragColor (optionally
+ * followed by one if-block that solely scales gl_FragColor.a, and any number
+ * of side-effect-free local declarations), returns that uniform's name;
+ * otherwise NULL. *has_alpha_if (optional) is set when the alpha-modulating
+ * if is present: the caller must then prove the branch is dead (e.g. its
+ * guard uniform makes the condition false) before skipping the interpreter. */
+const char* glsl_solid_frag_uniform(glsl_shader* s, int* has_alpha_if);
 
 /* Execute main() once. `ud`, `getv` and `setv` mediate every read/write of
  * interface variables and built-in inputs/outputs. Returns 1 on normal
@@ -112,6 +142,28 @@ int glsl_run(glsl_shader* s, void* ud, glsl_getvar_fn getv, glsl_setvar_fn setv)
  * behaves exactly like glsl_run). */
 int glsl_run_ex(glsl_shader* s, void* ud, glsl_getvar_fn getv, glsl_setvar_fn setv,
                 glsl_sample_fn sample);
+
+/* glsl_run_ex plus an optional tight-ABI texture fast path (see
+ * glsl_sample_fast_fn). The native JIT uses it to inline interior
+ * CLAMP+LINEAR bilinear sampling; the BC/AST paths ignore it. */
+int glsl_run_ex2(glsl_shader* s, void* ud, glsl_getvar_fn getv, glsl_setvar_fn setv,
+                 glsl_sample_fn sample, glsl_sample_fast_fn sample_fast);
+
+/* Per-thread run context for concurrent execution of one shader (the GL
+ * layer's band rasterizer). Each running thread owns one, initialised once
+ * with a distinct id; NULL means the single-threaded default context. */
+typedef struct glsl_tctx { unsigned long long gen; } glsl_tctx;
+void glsl_tctx_init(glsl_tctx* tc, unsigned id);
+
+/* 1 when `s` may be run from several threads at once through glsl_run_ex3
+ * (bytecode/JIT engine, no diagnostics armed). Call it on the launching
+ * thread before the workers start: it also latches the env gates. */
+int glsl_mt_safe(glsl_shader* s);
+
+/* glsl_run_ex2 with an explicit thread context (see glsl_tctx). The callbacks
+ * and `ud` must themselves be safe for the caller's threading. */
+int glsl_run_ex3(glsl_shader* s, void* ud, glsl_getvar_fn getv, glsl_setvar_fn setv,
+                 glsl_sample_fn sample, glsl_sample_fast_fn sample_fast, glsl_tctx* tc);
 
 #ifdef __cplusplus
 }
