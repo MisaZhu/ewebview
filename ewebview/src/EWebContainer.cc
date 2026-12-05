@@ -1045,7 +1045,7 @@ const std::string EWebContainer::getFullURL(const eweb_port_t* port, const std::
             const char* full = port->net.resolve_resource(port->net.ud,
                     clean_src.substr(6).c_str(), buf, (int)sizeof(buf));
             if(full != NULL) {
-                path = "file:/";
+                path = "file://";
                 path += full;
                 return path;
             }
@@ -1147,7 +1147,7 @@ uint8_t* EWebContainer::loadURL(const eweb_port_t* port, const std::string& url,
         return ret;
     }
     if(full_url.compare(0, 7, "file://") == 0) {
-        std::string path = full_url.substr(6);
+        std::string path = full_url.substr(7);
         if(!path.empty() && port->net.read_file) { //local file
             uint64_t start_ms = port->clock.tic_ms(port->clock.ud);
             ret = port->net.read_file(port->net.ud, path.c_str(), sz);
