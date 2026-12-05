@@ -527,7 +527,7 @@ static void normalize_url(const char* in, char* out, int outsz) {
        strncmp(in, "about:", 6) == 0 || strncmp(in, "data:", 5) == 0) {
         snprintf(out, outsz, "%s", in);
     } else if(in[0] == '/') {
-        snprintf(out, outsz, "file:%s", in);
+        snprintf(out, outsz, "file://%s", in);
     } else {
         snprintf(out, outsz, "https://%s", in);
     }
