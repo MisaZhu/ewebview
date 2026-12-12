@@ -72,3 +72,4 @@ build_*/
 _scratch*/
 .temp*
 .tmp*
+litehtml/aarch64/.hw-current
