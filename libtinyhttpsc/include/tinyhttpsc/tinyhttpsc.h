@@ -53,6 +53,15 @@ void HttpsRequestSetTimeout(TinyHttpsRequest* request, int timeout_ms);
 void HttpsRequestSetMaxRedirections(TinyHttpsRequest* request, int max_redirections);
 
 /**
+ * @brief Opt-in: accept self-signed / unknown-CA certificate chains.
+ * The embedder must show a certificate warning and get user consent first;
+ * normal requests keep full chain verification.
+ * @param request The request object
+ * @param on Non-zero to skip trust-anchor verification for this request
+ */
+void HttpsRequestSetInsecure(TinyHttpsRequest* request, int on);
+
+/**
  * @brief Add a header to the HTTPS request
  * @param request The request object
  * @param key Header name (e.g., "Content-Type")

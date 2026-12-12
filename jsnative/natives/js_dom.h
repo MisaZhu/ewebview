@@ -280,6 +280,11 @@ typedef struct js_dom_callbacks {
      * non-scrolling element. OPTIONAL: without it client* falls back to the
      * border box el_get_rect reports. */
     void  (*el_get_client_size)(void* ctx, js_element_t el, int* w, int* h);
+    /* clientLeft/clientTop: the left/top border width (border edge to padding
+     * edge), CSSOM View. amap's mousePos subtracts these from the event client
+     * coords; without the hook the reads are 0 (the common borderless case).
+     * OPTIONAL. */
+    void  (*el_get_client_offset)(void* ctx, js_element_t el, int* left, int* top);
     /* Whole-document content size (the scrollable extent) in CSS px: what
      * scrollWidth/scrollHeight report on the scrolling element (html/body),
      * as opposed to the viewport box el_get_rect reports for it. OPTIONAL:

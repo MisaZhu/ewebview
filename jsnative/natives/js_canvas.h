@@ -214,6 +214,13 @@ typedef struct js_canvas_callbacks {
     /* All coordinates are device space (the CTM was already applied by the
      * natives); the embedder clips to the bitmap. Colors are 0xAARRGGBB. */
     void (*fill_rect)(void* ctx, void* canvas, int x, int y, int w, int h, uint32_t color);
+    /* Erase the rect to fully transparent, REPLACING the existing pixels.
+     * clearRect cannot go through fill_rect: that callback src-over blends,
+     * and blending a zero-alpha word leaves the destination untouched, which
+     * made every ctx.clearRect() a silent no-op. NULL falls back to the
+     * fill_rect(0x00000000) encoding, which is only correct on a port whose
+     * fill_rect overwrites. */
+    void (*clear_rect)(void* ctx, void* canvas, int x, int y, int w, int h);
     void (*stroke_rect)(void* ctx, void* canvas, int x, int y, int w, int h, int lw, uint32_t color);
     void (*draw_line)(void* ctx, void* canvas, int x0, int y0, int x1, int y1, int lw, uint32_t color);
     void (*fill_circle)(void* ctx, void* canvas, int cx, int cy, int r, uint32_t color);

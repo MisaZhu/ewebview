@@ -38,6 +38,7 @@ extern "C" {
 
 #include "js_canvas.h"
 #include "js_webgl.h"
+#include "TypedArray/native_TypedArray.h" /* ImageData.data: real Uint8ClampedArray */
 #include "js_web.h"
 #include "js_natives_priv.h"
 #include <string.h>
@@ -1876,14 +1877,22 @@ static var_t* js_ctx_isPointInStroke(vm_t* vm, var_t* env, void* data) {
 static var_t* js_ctx_clearRect(vm_t* vm, var_t* env, void* data) {
     js_canvas_state* st = state_any(vm, data);
     js_canvas_ctx* cv = ctx_from_env(env);
-    if(cv == NULL || cv->canvas == NULL || st == NULL || st->cb.fill_rect == NULL) return NULL;
+    if(cv == NULL || cv->canvas == NULL || st == NULL) return NULL;
     float x = get_float(env, "x"), y = get_float(env, "y"), w = get_float(env, "w"), h = get_float(env, "h");
     float x0, y0, x1, y1;
     cv_xform(cv, x, y, &x0, &y0);
     cv_xform(cv, x + w, y + h, &x1, &y1);
     int ix = (int)(fminf(x0, x1) + 0.5f), iy = (int)(fminf(y0, y1) + 0.5f);
     int jx = (int)(fmaxf(x0, x1) + 0.5f), jy = (int)(fmaxf(y0, y1) + 0.5f);
-    st->cb.fill_rect(st->ctx, cv->canvas, ix, iy, jx - ix, jy - iy, 0x00000000u);
+    if(jx <= ix || jy <= iy) return NULL;
+    /* Prefer the embedder's real erase. The old fill_rect(0x00000000)
+     * encoding is a src-over blend of a zero-alpha word, which leaves the
+     * destination untouched on every port whose fill_rect blends - so
+     * clearRect never cleared anything. */
+    if(st->cb.clear_rect != NULL)
+        st->cb.clear_rect(st->ctx, cv->canvas, ix, iy, jx - ix, jy - iy);
+    else if(st->cb.fill_rect != NULL)
+        st->cb.fill_rect(st->ctx, cv->canvas, ix, iy, jx - ix, jy - iy, 0x00000000u);
     return NULL;
 }
 
@@ -3191,9 +3200,13 @@ static var_t* js_ctx_drawImage(vm_t* vm, var_t* env, void* data) {
 /* ------------------------------------------------------------------ */
 
 /* ImageData instance layout: ->value points at a heap cv_imagedata that
- * owns an embedder bitmap plus its dimensions. The `data` property is a
- * Uint8ClampedArray-like JS array of length w*h*4 (lazily materialized on
- * read; writing back is handled by putImageData reading the array). */
+ * owns an embedder bitmap plus its dimensions. The `data` property is a real
+ * Uint8ClampedArray of length w*h*4, materialized once and cached on the
+ * instance (@@iddata) so repeated reads return the SAME view (spec) and JS
+ * edits survive until putImageData writes them back. A plain Array used to
+ * stand in here: amap's TinySDF alpha scan does w*h indexed reads per glyph,
+ * and generic member lookup on a plain Array cost ~250 us/read (~270 ms per
+ * 32x32 glyph, zero map labels within the page budget). */
 typedef struct {
     void* bitmap;       /* embedder-owned via bitmap_create */
     int   w, h;
@@ -3219,55 +3232,117 @@ static var_t* js_imagedata_get_height(vm_t* vm, var_t* env, void* data) {
     return var_new_int(vm, id ? id->h : 0);
 }
 
-/* Build the `data` array (w*h*4 bytes, RGBA order per spec) from the bitmap.
- * The embedder's bitmap is ARGB; we swizzle on read. */
+/* Build the `data` Uint8ClampedArray (w*h*4 bytes, RGBA order per spec) from
+ * the bitmap. The embedder's bitmap is ARGB; we swizzle on read. The view is
+ * cached on the instance: the spec hands out the same array on every read. */
 static var_t* js_imagedata_get_data(vm_t* vm, var_t* env, void* data) {
     (void)data; var_t* t = get_obj(env, THIS);
     cv_imagedata* id = (t != NULL) ? (cv_imagedata*)t->value : NULL;
-    var_t* arr = var_new_array(vm);
-    if(arr == NULL || id == NULL) return arr;
-    uint32_t n = (uint32_t)(id->w * id->h * 4);
-    uint32_t* px = NULL;
-    int pw = 0, ph = 0;
-    if(id->state != NULL && id->state->cb.bitmap_data != NULL)
-        px = id->state->cb.bitmap_data(id->state->ctx, id->bitmap, &pw, &ph);
-    for(uint32_t i = 0; i < n; ++i) {
-        uint8_t v = 0;
-        if(px != NULL) {
-            uint32_t p = px[i / 4];
-            int comp = i % 4;
-            if(comp == 0) v = (uint8_t)((p >> 16) & 0xFF);       /* R */
-            else if(comp == 1) v = (uint8_t)((p >> 8) & 0xFF);   /* G */
-            else if(comp == 2) v = (uint8_t)(p & 0xFF);          /* B */
-            else v = (uint8_t)((p >> 24) & 0xFF);                /* A */
-        }
-        var_array_add(arr, var_new_int(vm, v));
+    if(t != NULL) {
+        var_t* cached = var_find_own_member_var(t, "@@iddata");
+        if(cached != NULL) return var_ref(cached);
     }
-    return arr;
+    uint32_t n = (id != NULL) ? (uint32_t)(id->w * id->h * 4) : 0;
+    uint8_t* bytes = (n > 0) ? (uint8_t*)mario_malloc(n) : NULL;
+    if(bytes != NULL) {
+        uint32_t* px = NULL;
+        int pw = 0, ph = 0;
+        if(id->state != NULL && id->state->cb.bitmap_data != NULL)
+            px = id->state->cb.bitmap_data(id->state->ctx, id->bitmap, &pw, &ph);
+        /* The embedder backing may sit at device resolution (dpr x dpr per
+         * logical pixel, same mapping as gfx.set_pixel/get_pixel). A linear
+         * px[i/4] walk would read interleaved half-rows of the top-left
+         * quarter at dpr>1 - exactly the garbage TinySDF's alpha scan then
+         * turns into skeletonised SDF glyphs. Index the block's top-left
+         * device pixel, symmetric with ek_get_pixel. */
+        int dx = 1, dy = 1;
+        if(px != NULL && id->w > 0 && id->h > 0 && pw >= id->w && ph >= id->h) {
+            dx = pw / id->w; dy = ph / id->h;
+            if(dx < 1) dx = 1;
+            if(dy < 1) dy = 1;
+        }
+        for(uint32_t i = 0; i < n; ++i) {
+            uint8_t v = 0;
+            if(px != NULL) {
+                uint32_t pix = i / 4;
+                uint32_t x = pix % (uint32_t)id->w, y = pix / (uint32_t)id->w;
+                uint32_t p = px[(size_t)(y * dy) * pw + (x * dx)];
+                int comp = i % 4;
+                if(comp == 0) v = (uint8_t)((p >> 16) & 0xFF);       /* R */
+                else if(comp == 1) v = (uint8_t)((p >> 8) & 0xFF);   /* G */
+                else if(comp == 2) v = (uint8_t)(p & 0xFF);          /* B */
+                else v = (uint8_t)((p >> 24) & 0xFF);                /* A */
+            }
+            bytes[i] = v;
+        }
+    }
+    var_t* ta = native_TypedArray_from_bytes(vm, TA_UINT8CLAMPED, bytes, (int64_t)n);
+    if(bytes != NULL) mario_free(bytes);
+    if(t != NULL && ta != NULL) {
+        node_t* hn = var_add(t, "@@iddata", ta);
+        if(hn != NULL) { hn->invisable = 1; hn->be_unenumerable = 1; }
+    }
+    return ta;
 }
 
-/* Write a JS data array back into the bitmap (used by putImageData). */
-static void cv_imagedata_write(cv_imagedata* id, var_t* arr) {
+/* Write a JS data array back into the bitmap (used by putImageData). Accepts
+ * the cached Uint8ClampedArray view or a plain array alike. */
+static void cv_imagedata_write(vm_t* vm, cv_imagedata* id, var_t* arr) {
     if(id == NULL || arr == NULL || id->state == NULL) return;
     uint32_t n = (uint32_t)(id->w * id->h * 4);
-    uint32_t len = var_array_size(arr);
+    int is_ta = var_is_typedarray(arr);
+    uint32_t len = is_ta ? (uint32_t)var_get_int(var_find_own_member_var(arr, "length"))
+                         : var_array_size(arr);
     if(len < n) n = len;
     uint32_t* px = NULL;
     int pw = 0, ph = 0;
     if(id->state->cb.bitmap_data != NULL)
         px = id->state->cb.bitmap_data(id->state->ctx, id->bitmap, &pw, &ph);
+    /* Device-resolution backing: fill the whole dpr x dpr block per logical
+     * pixel (same semantics as ek_set_pixel) so the block-top-left reads of
+     * the data view / get_pixel see the intended colour at full strength. */
+    int dx = 1, dy = 1;
+    if(px != NULL && id->w > 0 && id->h > 0 && pw >= id->w && ph >= id->h) {
+        dx = pw / id->w; dy = ph / id->h;
+        if(dx < 1) dx = 1;
+        if(dy < 1) dy = 1;
+    }
     for(uint32_t i = 0; i + 3 < n; i += 4) {
-        node_t* nr = var_array_get(arr, (int32_t)i);
-        node_t* ng = var_array_get(arr, (int32_t)i+1);
-        node_t* nb = var_array_get(arr, (int32_t)i+2);
-        node_t* na = var_array_get(arr, (int32_t)i+3);
-        int r = nr ? var_get_int(nr->var) : 0;
-        int g = ng ? var_get_int(ng->var) : 0;
-        int b = nb ? var_get_int(nb->var) : 0;
-        int a = na ? var_get_int(na->var) : 255;
+        int r = 0, g = 0, b = 0, a = 255;
+        if(is_ta) {
+            var_t* vr = var_typedarray_get_at(vm, arr, (int64_t)i);
+            var_t* vg = var_typedarray_get_at(vm, arr, (int64_t)i+1);
+            var_t* vb = var_typedarray_get_at(vm, arr, (int64_t)i+2);
+            var_t* va = var_typedarray_get_at(vm, arr, (int64_t)i+3);
+            if(vr) { r = var_get_int(vr); var_unref(vr); }
+            if(vg) { g = var_get_int(vg); var_unref(vg); }
+            if(vb) { b = var_get_int(vb); var_unref(vb); }
+            if(va) { a = var_get_int(va); var_unref(va); }
+        } else {
+            node_t* nr = var_array_get(arr, (int32_t)i);
+            node_t* ng = var_array_get(arr, (int32_t)i+1);
+            node_t* nb = var_array_get(arr, (int32_t)i+2);
+            node_t* na = var_array_get(arr, (int32_t)i+3);
+            if(nr) r = var_get_int(nr->var);
+            if(ng) g = var_get_int(ng->var);
+            if(nb) b = var_get_int(nb->var);
+            if(na) a = var_get_int(na->var);
+        }
         uint32_t c = ((uint32_t)clamp_u8(a) << 24) | ((uint32_t)clamp_u8(r) << 16) |
                      ((uint32_t)clamp_u8(g) << 8) | (uint32_t)clamp_u8(b);
-        if(px != NULL) px[i / 4] = c;
+        if(px != NULL) {
+            uint32_t pix = i / 4;
+            uint32_t x = pix % (uint32_t)id->w, y = pix / (uint32_t)id->w;
+            for(int by = 0; by < dy; ++by) {
+                size_t yy = (size_t)(y * dy + by);
+                if(yy >= (size_t)ph) break;
+                for(int bx = 0; bx < dx; ++bx) {
+                    size_t xx = (size_t)(x * dx + bx);
+                    if(xx >= (size_t)pw) break;
+                    px[yy * pw + xx] = c;
+                }
+            }
+        }
         else if(id->state->cb.set_pixel != NULL) {
             int x = (int)((i / 4) % (uint32_t)id->w);
             int y = (int)((i / 4) / (uint32_t)id->w);
@@ -3374,11 +3449,12 @@ static var_t* js_ctx_putImageData(vm_t* vm, var_t* env, void* data) {
     }
     if(dirtyW <= 0 || dirtyH <= 0) return NULL;
     /* putImageData ignores the CTM and globalAlpha per spec; it writes raw
-     * pixels. If the JS side mutated `data`, re-read it back into the bitmap
-     * first. We detect mutation by checking whether the data array was
-     * materialized (cached on the instance). For simplicity we always write
-     * from the bitmap; JS-side data edits are picked up by the getter
-     * re-reading the bitmap, which round-trips. */
+     * pixels. JS-side edits to image_data.data (the cached Uint8ClampedArray
+     * view) must land in the bitmap first, then the bitmap is copied out. */
+    {
+        var_t* edited = var_find_own_member_var(n0->var, "@@iddata");
+        if(edited != NULL) cv_imagedata_write(vm, id, edited);
+    }
     for(int y = 0; y < dirtyH; ++y) {
         for(int x = 0; x < dirtyW; ++x) {
             uint32_t c = 0;
@@ -3830,7 +3906,13 @@ static var_t* js_el_toDataURL(vm_t* vm, var_t* env, void* data) {
     int h = el_int_attr(st, el, "height", 150);
 
     /* Reuse the drawn canvas when one exists for this element id; otherwise
-     * canvas_create yields a fresh (transparent) bitmap of the right size. */
+     * canvas_create yields a fresh (transparent) bitmap of the right size.
+     * toDataURL only READS, so resolve the existing store first: canvas_create
+     * with real dims resizes on an id hit, and EWebCanvas::resize resets the
+     * bitmap even at an unchanged size (spec: a width/height assignment resets
+     * it). Passing (w,h) here therefore returned a blank PNG for any canvas the
+     * page had already drawn into. Negative dims mean "resolve only, never
+     * create, never resize". */
     void* canvas = NULL;
     if(st != NULL && st->cb.canvas_create != NULL && el != NULL) {
         char idbuf[48];
@@ -3841,7 +3923,8 @@ static var_t* js_el_toDataURL(vm_t* vm, var_t* env, void* data) {
             if(id != NULL) mario_free((void*)id);
             id = idbuf;
         }
-        canvas = st->cb.canvas_create(st->ctx, id, w, h);
+        canvas = st->cb.canvas_create(st->ctx, id, -1, -1);
+        if(canvas == NULL) canvas = st->cb.canvas_create(st->ctx, id, w, h);
         if(id != idbuf && id != NULL) mario_free((void*)id);
     }
 

@@ -1013,7 +1013,8 @@ void litehtml::style::parse_short_background( const tstring& val, const tchar_t*
 			}
 
 		} else if( !t_strncasecmp(tok->c_str(), _t("linear-gradient("), 16) ||
-				   !t_strncasecmp(tok->c_str(), _t("conic-gradient("), 15) )
+				   !t_strncasecmp(tok->c_str(), _t("conic-gradient("), 15) ||
+				   !t_strncasecmp(tok->c_str(), _t("radial-gradient("), 16) )
 		{
 			/* Gradient paint syntax must reach background-image; the colour
 			 * branch below would swallow it as an unresolvable colour. */

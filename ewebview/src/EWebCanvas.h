@@ -61,11 +61,17 @@ public:
 
     /* Re-create the backing surface at new dims (canvas.width/height setter).
      * Contents are cleared, matching the HTML spec's bitmap reset on resize.
-     * No-op when the dims are unchanged or the port cannot allocate. */
+     * Assigning the SAME dims also resets the bitmap: the spec resets on every
+     * assignment, not only when the size changes, and code that reuses one
+     * canvas per glyph (tiny-sdf) depends on that to drop the previous glyph
+     * before reading the next one back with getImageData. */
     void resize(int w, int h);
 
     /* --- rects / lines --- */
     void fillRect(int x, int y, int w, int h, uint32_t color);
+    /* Real erase for clearRect(): fillRect src-over blends, and blending a
+     * zero-alpha word leaves the destination untouched. */
+    void clearRect(int x, int y, int w, int h);
     void strokeRect(int x, int y, int w, int h, int lw, uint32_t color);
     void drawLine(int x0, int y0, int x1, int y1, int w, uint32_t color);
 

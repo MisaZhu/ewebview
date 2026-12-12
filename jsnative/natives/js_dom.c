@@ -639,6 +639,21 @@ static var_t* wrap_element(vm_t* vm, js_element_t el) {
                         if(sproto != NULL) var_set_prototype(obj, sproto);
                     }
                 }
+                /* Canvas / image interfaces: texImage2D wrappers gate on
+                 * `src instanceof HTMLCanvasElement / HTMLImageElement` to pick
+                 * the bitmap upload path; a bare HTMLElement wrapper failed the
+                 * gate and fell through to src.data (undefined), uploading an
+                 * EMPTY texture (the amap SDF glyph atlas stayed zero -> no map
+                 * labels). Reparent onto the interface prototype (linked under
+                 * HTMLElement.prototype) so instanceof matches Chrome. */
+                if(strcmp(tg, "canvas") == 0 || strcmp(tg, "img") == 0) {
+                    var_t* icls = var_find_own_member_var(vm->root,
+                                        strcmp(tg, "canvas") == 0 ? "HTMLCanvasElement" : "HTMLImageElement");
+                    if(icls != NULL) {
+                        var_t* iproto = var_get_prototype(icls);
+                        if(iproto != NULL) var_set_prototype(obj, iproto);
+                    }
+                }
                 /* SVG interfaces: react-inlinesvg gates on
                  * `parsedRoot instanceof SVGSVGElement`, so the <svg> wrapper
                  * must sit on the SVGSVGElement -> SVGElement -> Element chain
@@ -1429,7 +1444,12 @@ static void js_patch_date(vm_t* vm) {
 
 static var_t* js_math_trig(vm_t* vm, var_t* env, bool is_sin) {
     double a = (double)get_float(env, "a");
-    return var_new_float(vm, (float)(is_sin ? sin(a) : cos(a)));
+    /* float32 truncation here (and on PI/E below) flipped last-ulp math vs
+     * real JS: amap's worker Mercator captures n=Math.PI/180 at closure
+     * creation, so a float32 PI shifted every projected vertex ~0.36 m
+     * (htxgate1-4: 50000/50000 MISMATCH, lng identical, px off by the
+     * float32-PI ratio 1+2.78e-8). JS numbers are doubles - keep them. */
+    return var_new_float64(vm, is_sin ? sin(a) : cos(a));
 }
 static var_t* js_math_sin(vm_t* vm, var_t* env, void* data) { (void)data; return js_math_trig(vm, env, true); }
 static var_t* js_math_cos(vm_t* vm, var_t* env, void* data) { (void)data; return js_math_trig(vm, env, false); }
@@ -1439,8 +1459,8 @@ static void js_patch_math(vm_t* vm) {
     if(cls == NULL) return;
     /* vm_reg_var installs a plain (non-getter) data member on the prototype,
      * replacing the engine's PI()/E() functions with numbers. */
-    vm_reg_var(vm, cls, "PI", var_new_float(vm, 3.14159265358979f), true);
-    vm_reg_var(vm, cls, "E",  var_new_float(vm, 2.71828182845905f), true);
+    vm_reg_var(vm, cls, "PI", var_new_float64(vm, 3.14159265358979323846), true);
+    vm_reg_var(vm, cls, "E",  var_new_float64(vm, 2.71828182845904523536), true);
     vm_reg_static(vm, cls, "sin(a)", js_math_sin, NULL);
     vm_reg_static(vm, cls, "cos(a)", js_math_cos, NULL);
 }
@@ -1781,6 +1801,8 @@ static int js_fire_timer(vm_t* vm, js_dom_state* st, int idx) {
         t->cb = NULL;
     }
     if(cb == NULL || !cb->is_func) return 0;
+    if(t->raf && getenv("EWEB_RAFDBG") != NULL)
+        fprintf(stderr, "[rafdbg] fire id=%d t=%.1f\n", t->id, js_dom_monotonic_ms());
     func_t* cf = (func_t*)cb->value;
     int timer_id = t->id;
     bool microtask = t->microtask;
@@ -1829,11 +1851,24 @@ static int js_fire_timer(vm_t* vm, js_dom_state* st, int idx) {
     var_t* r = call_m_func(vm, NULL, cb, args);
     if(slow_dbg) {
         uint64_t elapsed = (uint64_t)js_dom_monotonic_ms() - cb_start;
-        if(elapsed >= 50)
-            fprintf(stderr, "[timerslow] id=%d micro=%d entrypc=%u native=%d elapsed=%llu ms\n",
+        if(elapsed >= 50) {
+            /* TEMP DIAG: locate the slow callback's source so a heavy reaction
+             * can be told from the generic core-js runner. Lookup only runs on
+             * the >=50ms path, so the probe stays off the hot fire loop. */
+            const char* surl = NULL; int sln = 0, scl = 0;
+            int shas = (cf != NULL && cf->native == NULL)
+                ? (int)bc_srcmap_locate_v8(&vm->bc, cf->pc, &surl, &sln, &scl) : 0;
+            /* wall= is the END of the callback (start = wall - elapsed) in
+             * CLOCK_REALTIME ms, i.e. the same base as Date.now(), so a slow
+             * callback can be placed on the wall-clock timeline without
+             * inheriting the timestamp of whatever line happened to precede it. */
+            fprintf(stderr, "[timerslow] id=%d micro=%d entrypc=%u native=%d elapsed=%llu ms wall=%lld at %s:%d:%d\n",
                 timer_id, microtask ? 1 : 0, (unsigned)(cf != NULL ? cf->pc : 0),
                 (cf != NULL && cf->native != NULL) ? 1 : 0,
-                (unsigned long long)elapsed);
+                (unsigned long long)elapsed,
+                (long long)js_dom_wall_ms(),
+                shas && surl ? surl : "-", sln, scl);
+        }
     }
     if(vm->propagating_err != NULL)
         vm_report_uncaught(vm);
@@ -1952,15 +1987,125 @@ int js_dom_poll_timers(vm_t* vm, uint64_t now_ms) {
      * inside the slice and across polls (the scan always picks micro first). */
     const uint64_t slice_start = js_dom_monotonic_ms();
     const uint64_t SLICE_MS = 40;
+    /* Microtasks get a large slice: the engine loop iterates at ~1 Hz on amap
+     * (software-GL repaint + heavy play reactions). The budget is checked AFTER
+     * firing a micro, and the queue head is often a HEAVY micro (worker tile
+     * decode 300-700 ms, SDF play up to 2000 ms) that alone overshoots a small
+     * slice - so a 40/200 ms budget drained exactly ONE micro per poll, leaving
+     * a ~199-deep due backlog whose tail (the SDF play reactions) starved for
+     * 100+ polls (mtdrain: this micro=1, max1=389-687, due=199, oldid +1/poll).
+     * A microtask checkpoint drains to EMPTY per spec; 5000 ms clears the finite
+     * backlog each poll (≈12 heavy or hundreds of cheap micros) while still
+     * bounding a self-rearming micro flood (wx $digest), with ITER_CAP as the
+     * hard backstop. */
+    const uint64_t MICRO_SLICE_MS = 5000;
+    /* TEMP A/B knob (MARIO_MICSLICE): per-poll micro wall budget. 5000 clears a
+     * finite backlog each poll but makes every poll a 5-6 s monopoly: macro
+     * hops (fetch settle, worker replies) queue behind the whole micro slice,
+     * so each boot-waterfall hop pays seconds of latency. A smaller slice
+     * interleaves macro/rAF legs between micro chunks at the same total
+     * compute. Default stays 5000 until the A/B picks a winner. */
+    static int64_t mic_slice_cached = -1;
+    if(mic_slice_cached < 0) {
+        const char* me = getenv("MARIO_MICSLICE");
+        mic_slice_cached = (me != NULL) ? atoll(me) : (int64_t)MICRO_SLICE_MS;
+        if(mic_slice_cached < 10) mic_slice_cached = 10;
+    }
+    const uint64_t micro_slice = (uint64_t)mic_slice_cached;
+    /* Macrotasks get their own generous slice. The worker sim pumps its task
+     * queue (LoadDynamicsTask play -> dynamicText labels) from a per=10 ms
+     * setTimeout tick; with a 40 ms macro slice only ~4 macros fired per poll
+     * against a ~16-deep due backlog, so the pump tick sat 4 s overdue (mtstuck
+     * per=10 rem=-4325) and LoadDynamicsTask never played. 200 ms lets the FIFO
+     * macro lane clear the backlog each poll (mtstuck per=10 cleared, macro cum
+     * 90->153). This does NOT affect the boot stall (security branch is always
+     * taken, db=true; the map-init async stall is independent - macro 40 boots
+     * stall identically). rAF keeps the tighter 40 ms frame slice. */
+    const uint64_t MACRO_SLICE_MS = 200;
+    /* The frame lane runs once per poll; micro+macro then get their OWN wall
+     * budget. Sharing one slice with the frame lane starved every macrotask:
+     * a map render rAF callback costs ~300 ms, so the lane alone overshot the
+     * slice and the post-lane break skipped the macro scan on every poll
+     * (worker pump ticks sat 33 s overdue, LoadDynamicsTask never played). */
+    int raf_done = 0;
+    /* Per-poll CUMULATIVE lane budgets (only the lane's own callback wall time
+     * counts), so a heavy micro drain no longer eats the macro slice and vice
+     * versa. Cumulative caps keep the old starvation fixes: a self-rearming
+     * micro flood (wx $digest) still bounded at 5000 ms/poll, a 0-ms macro
+     * chain at 200 ms/poll, rAF at the 40 ms frame slice. */
+    uint64_t micro_cum = 0, macro_cum = 0;
+    /* Once the micro slice is spent, hand the rest of the poll to a macro
+     * lane with its OWN budget instead of breaking out. A persistent micro
+     * backlog (amap's SDF play reactions + worker decode continuations kept
+     * ~45 due micros every poll) otherwise broke the loop inside the micro
+     * drain on EVERY poll, so the macro scan never ran: the worker pump's
+     * setTimeout ticks sat 30+ s overdue (mtstuck rem=-34317, 17 slots) and
+     * LoadDynamicsTask never played - map labels never built. Micro-before-
+     * macro order is preserved (micros still get the first slice); the macro
+     * lane only starts after that slice is spent, and the next poll begins
+     * with micros again. */
+    int macro_phase = 0;
+    /* DIAG (temp, MARIO_MTDRAIN): per-poll micro lane cost + heaviest single
+     * micro, to tell "budget too small" from "one heavy micro eats the slice". */
+    bool mtdrain = getenv("MARIO_MTDRAIN") != NULL;
+    uint64_t micro_spent = 0, micro_max = 0;
     while(iters++ < ITER_CAP) {
+        /* Frame lane: due rAF callbacks are the rendering opportunity - they
+         * must run once per frame even when a self-rearming microtask/macro
+         * flood owns the slice. amap's SDF label task pump and the map render
+         * loop both ride rAF; FIFO-by-id left them at the tail of a growing
+         * macro queue (exec ran twice in 40 s, 23 LangSDF tasks never ground,
+         * zero map labels). Fire the due frame batch first, then the usual
+         * micro-before-macro slice. A rAF re-armed inside its callback lands
+         * at +16 ms, so the batch cannot spin within one poll. */
+        if(!raf_done) {
+            raf_done = 1;
+            int raf_fired = 0;
+            /* Pick by registration (id) order, NOT slot order. A heavy rAF
+             * callback (amap's software-GL map render, ~300 ms) re-arms into
+             * the low slot it just freed, so a slot-order scan with the 40 ms
+             * slice break fired the same low-slot chain every poll and never
+             * reached the SDF pump's pending rAF one slot above it (id 1983
+             * sat due in slot 6 for 11 s while younger ids fired). Oldest-id
+             * first mirrors browser frame semantics and the macro FIFO below:
+             * a long-waiting callback outranks a fresh re-arm. */
+            while(raf_fired < 8) {
+                int rdue = -1, rbest = 0;
+                for(int i = 0; i < JS_TIMER_MAX; ++i)
+                    if(st->timers[i].active && st->timers[i].raf && !st->timers[i].microtask &&
+                       st->timers[i].remaining_ms <= 0 &&
+                       (rdue < 0 || st->timers[i].id < rbest)) { rdue = i; rbest = st->timers[i].id; }
+                if(rdue < 0) break;
+                fired += js_fire_timer(vm, st, rdue); raf_fired++;
+                if(js_dom_monotonic_ms() - slice_start >= SLICE_MS) break;
+            }
+        }
         int due = -1, best = 0;
-        for(int i = 0; i < JS_TIMER_MAX; ++i)
-            if(st->timers[i].active && st->timers[i].microtask && st->timers[i].remaining_ms <= 0 &&
-               (due < 0 || st->timers[i].id < best)) { due = i; best = st->timers[i].id; }
-        if(due >= 0) {
-            fired += js_fire_timer(vm, st, due); n_micro++;
-            if(js_dom_monotonic_ms() - slice_start >= SLICE_MS) break;
-            continue;
+        if(!macro_phase) {
+            for(int i = 0; i < JS_TIMER_MAX; ++i)
+                if(st->timers[i].active && st->timers[i].microtask && st->timers[i].remaining_ms <= 0 &&
+                   (due < 0 || st->timers[i].id < best)) { due = i; best = st->timers[i].id; }
+            if(due >= 0) {
+                uint64_t mt0 = js_dom_monotonic_ms();
+                fired += js_fire_timer(vm, st, due); n_micro++;
+                uint64_t md = js_dom_monotonic_ms() - mt0;
+                micro_cum += md;
+                if(md > micro_max) micro_max = md;
+                if(micro_cum >= micro_slice) {
+                    if(mtdrain) micro_spent = micro_cum;
+                    macro_phase = 1;
+                } else continue;
+            }
+            /* Micro queue drained naturally (no due micro): fall through to
+             * the macro lane WITHOUT latching macro_phase. The spec runs a
+             * microtask checkpoint after EVERY macrotask, so a reaction the
+             * macro queues (Actor <response> -> promise resolve -> .then) must
+             * run before the next macro, not one poll later. Latching here
+             * made every promise hop wait a full engine poll (~1-5 s under
+             * software-GL repaint): amap243 reset->tile chain HAC->HPS 3.5 s,
+             * HPS->FDS 3 s, FDS->decode settle 30 s, all pure poll latency.
+             * The macro lane's own cumulative cap below bounds the alternation
+             * when micros stay empty (0-ms self-rearming macro chains). */
         }
         due = -1;
         /* Macrotasks run in insertion (id) order, mirroring the microtask scan
@@ -1974,8 +2119,12 @@ int js_dom_poll_timers(vm_t* vm, uint64_t now_ms) {
             if(st->timers[i].active && !st->timers[i].microtask && st->timers[i].remaining_ms <= 0 &&
                (due < 0 || st->timers[i].id < best_macro)) { due = i; best_macro = st->timers[i].id; }
         if(due < 0) break;
+        uint64_t mc0 = js_dom_monotonic_ms();
         fired += js_fire_timer(vm, st, due); n_macro++;
-        if(js_dom_monotonic_ms() - slice_start >= SLICE_MS) break;
+        macro_cum += js_dom_monotonic_ms() - mc0;
+        if(macro_cum >= MACRO_SLICE_MS) break;
+        /* Microtask checkpoint: reactions queued by this macro outrank the
+         * next macrotask (loop head rescans micros while budget remains). */
     }
     /* DIAG (temp, MARIO_MTDRAIN): confirm/deny microtask starvation of the
      * macrotask queue. capHit means the drain loop ran to ITER_CAP without
@@ -1984,18 +2133,30 @@ int js_dom_poll_timers(vm_t* vm, uint64_t now_ms) {
      * shows the live microtask backlog (table pressure). Remove with probes. */
     if(getenv("MARIO_MTDRAIN") != NULL) {
         bool capped = (iters > ITER_CAP);
-        int act_micro = 0, act_macro = 0;
+        int act_micro = 0, act_macro = 0, due_micro = 0, old_micro_id = 0;
         for(int i = 0; i < JS_TIMER_MAX; ++i)
-            if(st->timers[i].active) { if(st->timers[i].microtask) act_micro++; else act_macro++; }
+            if(st->timers[i].active) {
+                if(st->timers[i].microtask) {
+                    act_micro++;
+                    if(st->timers[i].remaining_ms <= 0) {
+                        due_micro++;
+                        if(old_micro_id == 0 || st->timers[i].id < old_micro_id)
+                            old_micro_id = st->timers[i].id;
+                    }
+                } else act_macro++;
+            }
         static long c_micro = 0, c_macro = 0, c_cap = 0, c_poll = 0;
         static uint64_t s_last = 0;
         c_micro += n_micro; c_macro += n_macro; c_poll++;
         if(capped) c_cap++;
         uint64_t nm = js_dom_monotonic_ms();
+        if(!macro_phase) micro_spent = micro_cum;
         if(capped || nm - s_last >= 500) {
             s_last = nm;
-            fprintf(stderr, "[mtdrain] poll=%ld this(micro=%d macro=%d capped=%d) act(micro=%d macro=%d) cum(micro=%ld macro=%ld capHit=%ld) drops=%ld\n",
-                c_poll, n_micro, n_macro, capped ? 1 : 0, act_micro, act_macro, c_micro, c_macro, c_cap, (long)st->timer_drops);
+            fprintf(stderr, "[mtdrain] poll=%ld this(micro=%d macro=%d capped=%d) act(micro=%d macro=%d) due=%d oldid=%d micro_ms=%llu max1=%llu cum(micro=%ld macro=%ld capHit=%ld) drops=%ld\n",
+                c_poll, n_micro, n_macro, capped ? 1 : 0, act_micro, act_macro, due_micro, old_micro_id,
+                (unsigned long long)micro_spent, (unsigned long long)micro_max,
+                c_micro, c_macro, c_cap, (long)st->timer_drops);
             /* Stuck-timer detail: any ACTIVE slot already due (remaining<=0)
              * that the phase-2 scan should have fired this poll. Distinguishes
              * a corrupted remaining_ms (never due) from a corrupted cb (fires
@@ -4576,6 +4737,33 @@ static var_t* native_el_getBoundingClientRect(vm_t* vm, var_t* env, void* data) 
     return r;
 }
 
+/* getClientRects(): a DOMRectList of the element's border boxes. mario's layout
+ * reports a single box per element, so the list holds one DOMRect - and is EMPTY
+ * when the element has no layout box (display:none / detached), which is exactly
+ * what callers test via `.length` to detect hidden nodes. amap's map-skin toolbar
+ * useLayoutEffect calls n.getClientRects().length; with the method missing the
+ * throw landed in React's commit-phase error capture (captureCommitPhaseError)
+ * and switched the whole hydrated tree to amap's error-boundary page. */
+static var_t* native_el_getClientRects(vm_t* vm, var_t* env, void* data) {
+    js_dom_state* st = state_any(vm, data);
+    js_element_t el = this_handle(env);
+    var_t* list = var_new_array(vm);
+    int x = 0, y = 0, w = 0, h = 0;
+    if(el_viewport_rect(st, el, &x, &y, &w, &h) && (w > 0 || h > 0)) {
+        var_t* r = var_new_obj_no_proto(vm, NULL, NULL);
+        var_add(r, "x",      var_new_float(vm, (float)x));
+        var_add(r, "y",      var_new_float(vm, (float)y));
+        var_add(r, "left",   var_new_float(vm, (float)x));
+        var_add(r, "top",    var_new_float(vm, (float)y));
+        var_add(r, "width",  var_new_float(vm, (float)w));
+        var_add(r, "height", var_new_float(vm, (float)h));
+        var_add(r, "right",  var_new_float(vm, (float)(x + w)));
+        var_add(r, "bottom", var_new_float(vm, (float)(y + h)));
+        var_array_add(list, r);
+    }
+    return list;
+}
+
 /* Internal caret probe for the embedder's contenteditable caret paint:
  * el.__ewebCaretRect(offset) -> {x,y,width,height} in layout document
  * coordinates, or null when the embedder reports no insertion point. */
@@ -4598,7 +4786,8 @@ static var_t* native_el_caret_rect(vm_t* vm, var_t* env, void* data) {
 /* The offset/client/scroll size family all comes from the one border box the
  * embedder can report. `data` selects the field:
  * 0=offsetWidth 1=offsetHeight 2=offsetLeft 3=offsetTop
- * 4=clientWidth 5=clientHeight 6=scrollWidth 7=scrollHeight. */
+ * 4=clientWidth 5=clientHeight 6=scrollWidth 7=scrollHeight
+ * 8=clientLeft 9=clientTop. */
 static var_t* geom_get(vm_t* vm, var_t* env, void* data) {
     int which = (int)(intptr_t)data;
     js_dom_state* st = state_from_vm(vm);
@@ -4675,6 +4864,15 @@ static var_t* geom_get(vm_t* vm, var_t* env, void* data) {
                 return var_new_int(vm, (which == 6) ? sw : sh);
             }
             return var_new_int(vm, (which == 6) ? w : h);
+        }
+        case 8: case 9: {
+            /* clientLeft/Top: the left/top border width (CSSOM View). amap's
+             * mousePos subtracts them from the client coords; reading
+             * undefined here made every drag/zoom compute LngLat(NaN,NaN). */
+            int bl = 0, bt = 0;
+            if(st != NULL && st->cb.el_get_client_offset != NULL)
+                st->cb.el_get_client_offset(st->ctx, el, &bl, &bt);
+            return var_new_int(vm, (which == 8) ? bl : bt);
         }
         default: return var_new_int(vm, h);
     }
@@ -5023,6 +5221,8 @@ static var_t* native_requestAnimationFrame(vm_t* vm, var_t* env, void* data) {
     int id = js_add_timer(vm, st, cb, JS_FRAME_MS, false, false, false);
     for(int i = 0; i < JS_TIMER_MAX; ++i)
         if(st->timers[i].active && st->timers[i].id == id) { st->timers[i].raf = true; break; }
+    if(getenv("EWEB_RAFDBG") != NULL)
+        fprintf(stderr, "[rafdbg] sched id=%d t=%.1f\n", id, js_dom_monotonic_ms());
     return var_new_int(vm, id);
 }
 
@@ -6812,8 +7012,10 @@ bool js_register_dom_natives(vm_t* vm, void* ctx, const js_dom_callbacks_t* cb) 
      * with its prototype in the Element chain so both resolve. */
     {
         var_t* canvas_cls = vm_new_class(vm, "HTMLCanvasElement");
+        var_t* canvas_hcls = var_find_own_member_var(vm->root, "HTMLElement");
         if(canvas_cls != NULL)
-            var_set_prototype(var_get_prototype(canvas_cls), el_proto);
+            var_set_prototype(var_get_prototype(canvas_cls),
+                              canvas_hcls != NULL ? var_get_prototype(canvas_hcls) : el_proto);
     }
     /* Audio / HTMLAudioElement: see native_Audio_ctor. The prototype joins the
      * Element chain so play()/pause()/load()/addEventListener resolve; without
@@ -6909,7 +7111,13 @@ bool js_register_dom_natives(vm_t* vm, void* ctx, const js_dom_callbacks_t* cb) 
     };
     for(size_t i = 0; i < sizeof(kHtmlIfaces) / sizeof(kHtmlIfaces[0]); ++i) {
         if(var_find_own_member_var(vm->root, kHtmlIfaces[i]) != NULL) continue;
-        vm_new_class(vm, kHtmlIfaces[i]);
+        var_t* iface_cls = vm_new_class(vm, kHtmlIfaces[i]);
+        /* Every HTML*Element interface inherits HTMLElement.prototype in Chrome;
+         * link the inert placeholders so a reparented wrapper (canvas/img) keeps
+         * `instanceof HTMLElement / Element / Node` true as well. */
+        var_t* iface_hcls = var_find_own_member_var(vm->root, "HTMLElement");
+        if(iface_cls != NULL && iface_hcls != NULL)
+            var_set_prototype(var_get_prototype(iface_cls), var_get_prototype(iface_hcls));
     }
     /* baxia wraps HTMLScriptElement.prototype.src to decorate JSONP URLs. The
      * descriptor must be own to this interface and script wrappers must inherit
@@ -7129,6 +7337,7 @@ bool js_register_dom_natives(vm_t* vm, void* ctx, const js_dom_callbacks_t* cb) 
 
     /* Geometry + focus. */
     vm_reg_native(vm, el_cls, "getBoundingClientRect()", native_el_getBoundingClientRect, bridge);
+    vm_reg_native(vm, el_cls, "getClientRects()", native_el_getClientRects, bridge);
     vm_reg_native(vm, el_cls, "__ewebCaretRect(offset)", native_el_caret_rect, bridge);
     vm_reg_native(vm, el_cls, "focus()", native_el_focus, bridge);
     vm_reg_native(vm, el_cls, "blur()", native_el_blur, bridge);
@@ -7142,7 +7351,8 @@ bool js_register_dom_natives(vm_t* vm, void* ctx, const js_dom_callbacks_t* cb) 
     vm_reg_native(vm, el_cls, "scrollIntoView(a)", native_el_scrollIntoView, bridge);
     static const char* kGeomProps[] = {
         "offsetWidth", "offsetHeight", "offsetLeft", "offsetTop",
-        "clientWidth", "clientHeight", "scrollWidth", "scrollHeight"
+        "clientWidth", "clientHeight", "scrollWidth", "scrollHeight",
+        "clientLeft", "clientTop"
     };
     for(int i = 0; i < (int)(sizeof(kGeomProps) / sizeof(kGeomProps[0])); ++i)
         js_acc_on(vm, el_proto, kGeomProps[i], geom_get, NULL, (void*)(intptr_t)i);

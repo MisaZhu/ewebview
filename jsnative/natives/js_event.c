@@ -40,6 +40,8 @@ extern "C" {
 #define CLS_CUSTOMEVENT  "CustomEvent"
 #define CLS_MOUSEEVENT   "MouseEvent"
 #define CLS_KEYEVENT     "KeyboardEvent"
+#define CLS_WHEELEVENT   "WheelEvent"
+#define CLS_PROMREJECT   "PromiseRejectionEvent"
 #define CLS_ELEMENT      "Element"
 #define CLS_DOCUMENT     "Document"
 #define CLS_FRAGMENT     "DocumentFragment"
@@ -162,7 +164,7 @@ typedef struct {
      * page that overrides the global binding (e.g. a CustomEvent polyfill whose
      * shim calls document.createEvent) cannot hijack the factory into infinite
      * recursion. Index order matches kEventClasses[] below. */
-    var_t*        ev_cls[4];
+    var_t*        ev_cls[5];
     js_listener_t* listeners;
     int           listener_cap;
     uint64_t      next_listener_id;
@@ -174,7 +176,7 @@ typedef struct {
 static void event_state_free(void* p) {
     js_event_state* st = (js_event_state*)p;
     if(st == NULL) return;
-    for(int i = 0; i < 4; ++i)
+    for(int i = 0; i < 5; ++i)
         if(st->ev_cls[i] != NULL) var_unref(st->ev_cls[i]);   /* release the pinned class refs */
     for(int i = 0; i < st->listener_cap; ++i)
         if(st->listeners[i].type != NULL) mario_free(st->listeners[i].type);
@@ -540,6 +542,8 @@ static void ev_fill_key(vm_t* vm, var_t* ev, const js_event_init_t* in) {
  * data through any event type. */
 static const char* ev_pick_class(const js_event_init_t* in) {
     if(in->custom_detail != NULL) return CLS_CUSTOMEVENT;
+    if(strcmp(in->type, "wheel") == 0 || strcmp(in->type, "mousewheel") == 0)
+        return CLS_WHEELEVENT;
     if(is_mouse_type(in->type))   return CLS_MOUSEEVENT;
     if(is_key_type(in->type))     return CLS_KEYEVENT;
     return CLS_EVENT;
@@ -558,6 +562,7 @@ static var_t* ev_saved_cls(js_event_state* st, const char* cls) {
     else if(strcmp(cls, CLS_CUSTOMEVENT) == 0) idx = 1;
     else if(strcmp(cls, CLS_MOUSEEVENT) == 0)  idx = 2;
     else if(strcmp(cls, CLS_KEYEVENT) == 0)    idx = 3;
+    else if(strcmp(cls, CLS_WHEELEVENT) == 0)  idx = 4;
     if(idx < 0) return NULL;
     return st->ev_cls[idx];
 }
@@ -669,7 +674,10 @@ static var_t* native_ev_initCustomEvent(vm_t* vm, var_t* env, void* data) {
 /* Script-side constructors: new Event(type[, init]) & friends        */
 /* ------------------------------------------------------------------ */
 
-/* Shared body of the four constructors. `cls_kind` selects which extra field
+/* Defined below with the wheel dispatch path; the constructor needs it too. */
+static void ev_fill_wheel(vm_t* vm, var_t* ev, int delta_x, int delta_y, int wheel_delta);
+
+/* Shared body of the constructors. `cls_kind` selects which extra field
  * group to fill, independently of the class name so that
  * `new Event('click', {clientX:1})` still exposes clientX. */
 static var_t* ev_ctor(vm_t* vm, var_t* env, int cls_kind) {
@@ -712,6 +720,15 @@ static var_t* ev_ctor(vm_t* vm, var_t* env, int cls_kind) {
     bool key   = (cls_kind == 3) || is_key_type(type);
     if(mouse) ev_fill_mouse(vm, obj, &in);
     if(key)   ev_fill_key(vm, obj, &in);
+    /* WheelEvent inherits the MouseEvent fields (is_mouse_type covers wheel),
+     * plus the delta group. amap's zoom handler reads deltaMode/deltaY. */
+    if(cls_kind == 4 || strcmp(type, "wheel") == 0 || strcmp(type, "mousewheel") == 0) {
+        int dx = (int)ev_opt_num(opts, "deltaX", 0);
+        int dy = (int)ev_opt_num(opts, "deltaY", 0);
+        ev_fill_wheel(vm, obj, dx, dy, -dy);
+        ev_set_int(vm, obj, "deltaZ",    (int)ev_opt_num(opts, "deltaZ", 0));
+        ev_set_int(vm, obj, "deltaMode", (int)ev_opt_num(opts, "deltaMode", 0));
+    }
     if(cls_kind == 1) {
         var_t* detail = ev_opt_var(opts, "detail");
         ev_set(vm, obj, "detail", (detail != NULL) ? detail : var_new_null(vm));
@@ -725,8 +742,32 @@ static var_t* ev_ctor(vm_t* vm, var_t* env, int cls_kind) {
 
 static var_t* native_event_ctor(vm_t* vm, var_t* env, void* data)      { (void)data; return ev_ctor(vm, env, 0); }
 static var_t* native_custom_ctor(vm_t* vm, var_t* env, void* data)     { (void)data; return ev_ctor(vm, env, 1); }
+
+/* new PromiseRejectionEvent(type, {promise, reason}): the unhandledrejection/
+ * rejectionhandled event class. core-js's native-Promise trust detection
+ * requires typeof PromiseRejectionEvent === "function" (rm.REJECTION_EVENT);
+ * without it the polyfills chunk force-installs its Promise polyfill even
+ * when toString/species checks pass, and that polyfill flushes every
+ * reaction synchronously inside one microtask (24 s engine monopoly). */
+static var_t* native_promreject_ctor(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    var_t* obj = js_this(env);
+    if(obj == NULL) return NULL;
+    mstr_t* s = mstr_new("");
+    const char* type = js_arg_cstr(env, 0, s);
+    var_t* opts = js_arg(env, 1);
+    ev_fill_common(vm, obj, type, ev_opt_bool(opts, "bubbles", false),
+                   ev_opt_bool(opts, "cancelable", false), false);
+    var_t* p = ev_opt_var(opts, "promise");
+    ev_set(vm, obj, "promise", (p != NULL) ? p : var_new_null(vm));
+    var_t* r = ev_opt_var(opts, "reason");
+    ev_set(vm, obj, "reason", (r != NULL) ? r : var_new(vm));
+    mstr_free(s);
+    return NULL;
+}
 static var_t* native_mouse_ctor(vm_t* vm, var_t* env, void* data)      { (void)data; return ev_ctor(vm, env, 2); }
 static var_t* native_key_ctor(vm_t* vm, var_t* env, void* data)        { (void)data; return ev_ctor(vm, env, 3); }
+static var_t* native_wheel_ctor(vm_t* vm, var_t* env, void* data)      { (void)data; return ev_ctor(vm, env, 4); }
 
 /* ------------------------------------------------------------------ */
 /* Document.createEvent(interface)                                     */
@@ -757,6 +798,9 @@ static var_t* native_document_createEvent(vm_t* vm, var_t* env, void* data) {
             js_ascii_casecmp(iface, "KeyboardEvents") == 0 ||
             js_ascii_casecmp(iface, "KeyEvents") == 0)
         cls = CLS_KEYEVENT;
+    else if(js_ascii_casecmp(iface, "WheelEvent") == 0 ||
+            js_ascii_casecmp(iface, "WheelEvents") == 0)
+        cls = CLS_WHEELEVENT;
     var_t* ev = ev_new_pinned(vm, cls);
     if(ev != NULL) {
         /* new_obj() allocates WITHOUT running the constructor, so the instance
@@ -769,6 +813,10 @@ static var_t* native_document_createEvent(vm_t* vm, var_t* env, void* data) {
         ev_fill_common(vm, ev, "", false, false, false);
         if(strcmp(cls, CLS_MOUSEEVENT) == 0) ev_fill_mouse(vm, ev, &in);
         if(strcmp(cls, CLS_KEYEVENT) == 0)   ev_fill_key(vm, ev, &in);
+        if(strcmp(cls, CLS_WHEELEVENT) == 0) {
+            ev_fill_mouse(vm, ev, &in);   /* WheelEvent carries MouseEvent fields */
+            ev_fill_wheel(vm, ev, 0, 0, 0);
+        }
         if(strcmp(cls, CLS_CUSTOMEVENT) == 0) ev_set(vm, ev, "detail", var_new_null(vm));
     }
     mstr_free(s);
@@ -1415,10 +1463,10 @@ bool js_register_event_natives(vm_t* vm) {
      * CustomEvent/MouseEvent/KeyboardEvent are independent classes that share
      * the same method set, registered from this one table. */
     static const char* kEventClasses[] = {
-        CLS_EVENT, CLS_CUSTOMEVENT, CLS_MOUSEEVENT, CLS_KEYEVENT
+        CLS_EVENT, CLS_CUSTOMEVENT, CLS_MOUSEEVENT, CLS_KEYEVENT, CLS_WHEELEVENT
     };
-    var_t* ev_cls[4];
-    for(int c = 0; c < 4; ++c) {
+    var_t* ev_cls[5];
+    for(int c = 0; c < 5; ++c) {
         ev_cls[c] = vm_new_class(vm, kEventClasses[c]);
         st->ev_cls[c] = ev_cls[c];   /* pin for ev_new_pinned (survives global override) */
         /* Hold a reference: a page may reassign the global (window.CustomEvent =
@@ -1439,6 +1487,14 @@ bool js_register_event_natives(vm_t* vm) {
         vm_reg_var(vm, ev_cls[c], "CAPTURING_PHASE", var_new_int(vm, 1), true);
         vm_reg_var(vm, ev_cls[c], "AT_TARGET",       var_new_int(vm, 2), true);
         vm_reg_var(vm, ev_cls[c], "BUBBLING_PHASE",  var_new_int(vm, 3), true);
+        /* WheelEvent deltaMode constants: amap's zoom handler reads
+         * WheelEvent.DOM_DELTA_LINE / DOM_DELTA_PAGE off the global; without
+         * them every wheel-zoom threw and the map never zoomed. */
+        if(c == 4) {
+            vm_reg_var(vm, ev_cls[c], "DOM_DELTA_PIXEL", var_new_int(vm, 0), true);
+            vm_reg_var(vm, ev_cls[c], "DOM_DELTA_LINE",  var_new_int(vm, 1), true);
+            vm_reg_var(vm, ev_cls[c], "DOM_DELTA_PAGE",  var_new_int(vm, 2), true);
+        }
     }
     /* Script-side constructors: `new Event(type, init)` & friends. */
     if(ev_cls[0] != NULL)
@@ -1449,6 +1505,21 @@ bool js_register_event_natives(vm_t* vm) {
         vm_reg_native(vm, ev_cls[2], "constructor(type, options)", native_mouse_ctor, bridge);
     if(ev_cls[3] != NULL)
         vm_reg_native(vm, ev_cls[3], "constructor(type, options)", native_key_ctor, bridge);
+    if(ev_cls[4] != NULL)
+        vm_reg_native(vm, ev_cls[4], "constructor(type, options)", native_wheel_ctor, bridge);
+    /* PromiseRejectionEvent: independent class sharing the Event method set
+     * (same flat-class convention as CustomEvent/MouseEvent above). */
+    {
+        var_t* pr_cls = vm_new_class(vm, CLS_PROMREJECT);
+        if(pr_cls != NULL) {
+            vm_reg_native(vm, pr_cls, "constructor(type, options)", native_promreject_ctor, bridge);
+            vm_reg_native(vm, pr_cls, "preventDefault()", native_ev_preventDefault, bridge);
+            vm_reg_native(vm, pr_cls, "stopPropagation()", native_ev_stopPropagation, bridge);
+            vm_reg_native(vm, pr_cls, "stopImmediatePropagation()", native_ev_stopImmediate, bridge);
+            vm_reg_native(vm, pr_cls, "composedPath()", native_ev_composedPath, bridge);
+            vm_reg_native(vm, pr_cls, "initEvent(t, b, c)", native_ev_initEvent, bridge);
+        }
+    }
 
     /* ---- EventTarget methods ----
      * Document and Element are classes, so the methods go on their prototypes;

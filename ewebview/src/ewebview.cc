@@ -2358,7 +2358,14 @@ bool EWebEngine::engineHandleCommand(const EWebCmd& cmd)
                 bool scrolled = scrollIframeAt(cx, cy, dy);
                 litehtml::element* target = hitElementAt(cx, cy);
                 for(litehtml::element* e = target; e != nullptr && !scrolled; e = e->parent()) {
-                    if(e->get_overflow() <= litehtml::overflow_visible) continue;
+                    /* css-overflow / CSSOM View: overflow:hidden is scrollable
+                     * programmatically but NEVER by the user's wheel - the
+                     * gesture chains past it. apple.com's galleries clip a
+                     * taller image in a hidden box; scrolling that box moved
+                     * the picture while the page stayed put. Only auto/scroll
+                     * containers accept the wheel. */
+                    litehtml::overflow ov = e->get_overflow();
+                    if(ov != litehtml::overflow_scroll && ov != litehtml::overflow_auto) continue;
                     int sx = 0, sy = 0;
                     e->eweb_get_scroll(&sx, &sy);
                     if(e->eweb_set_scroll(sx, sy + dy)) {
@@ -2506,8 +2513,97 @@ bool EWebEngine::engineHandleCommand(const EWebCmd& cmd)
     }
 }
 
+/* Host portion of an absolute http(s) url (no port), for the per-host
+ * certificate exception table and the interstitial copy. */
+static std::string ewebUrlHost(const std::string& url)
+{
+    size_t s = url.find("://");
+    if(s == std::string::npos) return std::string();
+    s += 3;
+    size_t e = s;
+    while(e < url.size() && url[e] != '/' && url[e] != ':' &&
+          url[e] != '?' && url[e] != '#') e++;
+    return url.substr(s, e - s);
+}
+
+static std::string ewebHtmlEscape(const std::string& s)
+{
+    std::string o;
+    for(size_t i = 0; i < s.size(); i++) {
+        switch(s[i]) {
+        case '&': o += "&amp;"; break;
+        case '<': o += "&lt;"; break;
+        case '>': o += "&gt;"; break;
+        case '"': o += "&quot;"; break;
+        default: o += s[i]; break;
+        }
+    }
+    return o;
+}
+
+/* Chrome-style load-error interstitial: a failed main-document fetch used to
+ * build an EMPTY document (pure white window, no explanation). Paint the
+ * reason instead; for https failures offer the per-host certificate
+ * exception ("continue anyway"), which engineNavigate turns into a
+ * net.set_insecure call plus a reload of the original url. */
+static std::string ewebLoadErrorPage(const std::string& url, const std::string& err,
+                                     bool canProceed)
+{
+    std::string host = ewebUrlHost(url);
+    if(host.empty()) host = url;
+    std::string eh = ewebHtmlEscape(host);
+    std::string eu = ewebHtmlEscape(url);
+    std::string em = ewebHtmlEscape(err.empty() ? std::string("unknown error") : err);
+    bool https = url.compare(0, 8, "https://") == 0;
+    std::string h;
+    h += "<!DOCTYPE html><html><head><meta charset=\"utf-8\">";
+    h += "<title>" + (https ? eh + " is not trusted" : eh + " can't be reached") + "</title>";
+    h += "<style>body{margin:0;background:#fff;color:#202124;"
+         "font-family:-apple-system,Helvetica,Arial,sans-serif;}"
+         ".wrap{max-width:600px;margin:80px auto;padding:0 24px;}"
+         "h1{font-size:22px;font-weight:600;margin:0 0 16px;}"
+         "p{font-size:14px;line-height:1.5;color:#5f6368;margin:0 0 12px;}"
+         ".code{font-size:12px;color:#80868b;margin:0 0 24px;}"
+         "a.btn{display:inline-block;padding:8px 16px;border-radius:4px;"
+         "font-size:13px;text-decoration:none;margin:0 8px 8px 0;}"
+         "a.safe{background:#1a73e8;color:#fff;}"
+         "a.proceed{border:1px solid #dadce0;color:#1a73e8;}</style></head><body>";
+    h += "<div class=\"wrap\">";
+    if(https) {
+        h += "<h1>Your connection is not private</h1>";
+        h += "<p>The certificate for <b>" + eh + "</b> is not trusted (self-signed "
+             "or unknown authority). Attackers might be trying to steal your "
+             "information.</p>";
+        h += "<p class=\"code\">ERR_CERT_AUTHORITY_INVALID \xc2\xb7 " + em + "</p>";
+        h += "<a class=\"btn safe\" href=\"about:blank\">Back to safety</a>";
+        if(canProceed)
+            h += "<a class=\"btn proceed\" href=\"eweb-proceed:" + eu +
+                 "\">Continue to " + eh + " (unsafe)</a>";
+    } else {
+        h += "<h1>This site can't be reached</h1>";
+        h += "<p>The connection to <b>" + eh + "</b> failed.</p>";
+        h += "<p class=\"code\">" + em + "</p>";
+        h += "<a class=\"btn safe\" href=\"" + eu + "\">Reload</a>";
+        h += "<a class=\"btn proceed\" href=\"about:blank\">Back to safety</a>";
+    }
+    h += "</div></body></html>";
+    return h;
+}
+
 void EWebEngine::engineNavigate(const std::string& url)
 {
+    /* Certificate interstitial "continue anyway": remember the per-host
+     * exception in the port, then navigate to the original https url. */
+    if(url.compare(0, 13, "eweb-proceed:") == 0) {
+        std::string orig = url.substr(13);
+        if(m_port.net.set_insecure != NULL) {
+            std::string host = ewebUrlHost(orig);
+            if(!host.empty())
+                m_port.net.set_insecure(m_port.net.ud, host.c_str(), 1);
+        }
+        engineNavigate(orig);
+        return;
+    }
     /* ENGINE-THREAD ONLY. Backs ECMD_NAVIGATE / ECMD_RELOAD and script-driven
      * navigation (jsRunPendingNavigation). Terminate the page being left:
      * drop every queued/landed download, then reset the build machine (which
@@ -4147,11 +4243,57 @@ static void* _ew_task_thread(void* p)
     return nullptr;
 }
 
+/* URL authority (host[:port]) for per-host scheduling decisions. */
+static std::string taskUrlAuthority(const std::string& url)
+{
+    size_t scheme = url.find("://");
+    size_t a = (scheme == std::string::npos) ? 0 : scheme + 3;
+    size_t slash = url.find('/', a);
+    return url.substr(a, (slash == std::string::npos ? url.size() : slash) - a);
+}
+
 bool EWebEngine::taskClaimableLocked(const EWebTask& t) const
 {
     /* Held scripts are invisible to claim/wait/spawn accounting alike, so
-     * the pool neither fetches them nor grows parked workers for them. */
-    return !t.loading && !(m_holdScriptsForCss && t.type == EWEB_TASK_SCRIPT);
+     * the pool neither fetches them nor grows parked workers for them.
+     * (r11/r12 A/B: relaxing this hold - per-host or fully - let the script
+     * burst contend for the CDN's ~960 KB/s per-IP pipe during the CSS drain
+     * and pushed main.js / first real content LATER, so the full hold stays.
+     * The wins come from kTaskScriptPerHostMax + telemetry demotion below.) */
+    if(t.loading || (m_holdScriptsForCss && t.type == EWEB_TASK_SCRIPT))
+        return false;
+    /* Cap concurrent script fetches like a browser's per-host connection
+     * limit. Letting the whole ~30-script burst open TLS handshakes at once
+     * (taobao r2: 25+ simultaneous connects) pushed every request's cost
+     * from ~100-450 ms to 2.4-3.7 s - handshake CPU contention plus CDN
+     * new-connection throttling - so the ordered queue waited LONGER than
+     * the old near-serial drain. A bounded window keeps per-request latency
+     * low while still overlapping the CDN round trips. */
+    if(t.type == EWEB_TASK_SCRIPT) {
+        int loading = 0;
+        int hostLoading = 0;
+        std::string host = taskUrlAuthority(t.url);
+        for(auto& q : m_taskQueue) {
+            if(q.type == EWEB_TASK_SCRIPT && q.loading) {
+                loading++;
+                if(taskUrlAuthority(q.url) == host)
+                    hostLoading++;
+            }
+        }
+        if(loading >= kTaskScriptInflightMax)
+            return false;
+        /* One script in flight per host: the alicdn edges serve this client
+         * at a ~670 KB/s AGGREGATE per-host cap (tbsolo/curl A/B: 6 parallel
+         * tbnav fetches each drop to ~112 KB/s; a different host in parallel
+         * keeps full speed). Sharing the pipe only delays the ordered
+         * queue's head - tbnav took 4.7 s beside traceSDK vs 0.7 s solo -
+         * while serialising in queue order lands each next blocker earliest
+         * and lets keep-alive reuse the one connection. Cross-host
+         * parallelism is untouched. */
+        if(hostLoading >= kTaskScriptPerHostMax)
+            return false;
+    }
+    return true;
 }
 
 void EWebEngine::releaseScriptHold()
@@ -4159,6 +4301,35 @@ void EWebEngine::releaseScriptHold()
     pthread_mutex_lock(&m_taskMutex);
     if(m_holdScriptsForCss) {
         m_holdScriptsForCss = false;
+        /* The held script burst queued no workers while it was invisible to
+         * claim/spawn accounting (addTask saw unclaimed=0), so only the few
+         * CSS-era workers exist to drain it - taobao's ~30 script fetches ran
+         * near-serially on them (max 6 in flight, ~5 s of CDN latency on the
+         * boot critical path). Grow the pool for the now-claimable burst the
+         * same way addTask does; the broadcast wakes the parked veterans. */
+        int unclaimed = 0;
+        for(auto& t : m_taskQueue) {
+            if(taskClaimableLocked(t))
+                unclaimed++;
+        }
+        while(unclaimed > m_taskThreads - m_taskBusy && m_taskThreads < kTaskPoolMax) {
+            m_taskThreads++;   /* claimed here so concurrent addTask calls agree */
+            pthread_mutex_unlock(&m_taskMutex);
+            pthread_t tid;
+            pthread_attr_t tattr;
+            pthread_attr_init(&tattr);
+            pthread_attr_setstacksize(&tattr, 8 * 1024 * 1024);
+            int task_rc = pthread_create(&tid, &tattr, _ew_task_thread, this);
+            pthread_attr_destroy(&tattr);
+            if(task_rc != 0) {
+                pthread_mutex_lock(&m_taskMutex);
+                m_taskThreads--;
+                break;
+            }
+            pthread_detach(tid);
+            pthread_mutex_lock(&m_taskMutex);
+            unclaimed--;
+        }
         pthread_cond_broadcast(&m_taskCond);
     }
     pthread_mutex_unlock(&m_taskMutex);
@@ -4285,6 +4456,12 @@ static int taskPriorityFor(const std::string& url, int type)
      * outrank the script burst queued ahead of it during the build. */
     if(type == EWEB_TASK_CSS)
         return kTaskPrioCritical;
+    /* Telemetry/analytics script bodies never contribute pixels; on a
+     * bandwidth-capped CDN edge (o.alicdn ~670 KB/s aggregate) they must not
+     * share the pipe with the ordered chain's next blocker. Fetch them only
+     * once nothing render-useful is waiting. */
+    if(type == EWEB_TASK_SCRIPT && jsUrlIsTelemetryBundle(url))
+        return kTaskPrioLow;
     if(type == EWEB_TASK_HTML ||
        type == EWEB_TASK_SCRIPT || type == EWEB_TASK_FONT_FACE ||
        type == EWEB_TASK_IFRAME)
@@ -4445,8 +4622,9 @@ bool EWebEngine::loadHtmlTask(const std::string& url)
     /* Top-level navigation: SameSite=Lax cookies may ride along even when the
      * initiator is another site, Strict ones may not. */
     std::string final_url;
+    std::string fetch_err;
     uint8_t* content = EWebContainer::loadURL(&m_port, url, &sz, taskPageUrl(), true,
-                                              &final_url, EWEB_REQUEST_DOCUMENT);
+                                              &final_url, EWEB_REQUEST_DOCUMENT, &fetch_err);
     if(content != NULL) {
         if(sz > 0)
             result.content.assign((char*)content, sz);
@@ -4460,6 +4638,12 @@ bool EWebEngine::loadHtmlTask(const std::string& url)
          * still keys the queue by the requested url). */
         if(!final_url.empty())
             result.url = final_url;
+    } else {
+        /* Failed fetch: paint the load-error interstitial instead of an
+         * empty white document (Chrome shows a warning page, never blank). */
+        result.content = ewebLoadErrorPage(url, fetch_err,
+                                           m_port.net.set_insecure != NULL);
+        result.ok = true;
     }
     EWEB_LOG("[ewebview] fetched html: url=%s ok=%d size=%d cost=%u ms\n",
         url.c_str(), result.ok ? 1 : 0, sz, (uint32_t)(ticMs() - fetch_start));
@@ -4478,6 +4662,27 @@ bool EWebEngine::loadCSSTask(const std::string& url)
      * site. */
     uint8_t* content = EWebContainer::loadURL(&m_port, url, &sz, taskPageUrl(), false,
                                               NULL, EWEB_REQUEST_STYLE);
+    /* A render-blocking sheet that never lands leaves the page half-styled
+     * (EwokOS sysinfo: the external /style.css carries the menubar/taskbar/
+     * window chrome and the body centering, so a dropped connect renders an
+     * unstyled, non-adaptive document). Embedded lighttpd boxes refuse some
+     * connects under concurrent load, so retry a connect-level failure a few
+     * times with backoff before giving up. m_pendingCss stays held for the
+     * whole task, so first paint remains gated until the sheet lands or the
+     * retries are exhausted - the page never flashes half-styled. */
+    for(int attempt = 0; content == NULL && attempt < 3; attempt++) {
+        static const int backoff_ms[3] = {250, 600, 1200};
+        struct timespec ts;
+        ts.tv_sec = backoff_ms[attempt] / 1000;
+        ts.tv_nsec = (long)(backoff_ms[attempt] % 1000) * 1000000L;
+        nanosleep(&ts, NULL);
+        sz = 0;
+        content = EWebContainer::loadURL(&m_port, url, &sz, taskPageUrl(), false,
+                                         NULL, EWEB_REQUEST_STYLE);
+        if(getenv("EWEB_NETDBG") != NULL)
+            fprintf(stderr, "[netdbg] css retry %d url=%s ok=%d\n",
+                    attempt + 1, url.c_str(), content != NULL ? 1 : 0);
+    }
     if(content != NULL) {
         if(sz > 0)
             result.content.assign((char*)content, sz);
@@ -5315,20 +5520,19 @@ bool EWebEngine::loadHtmlContent(const std::string& content)
     /* Persist the (post-reorder) async flags parallel to m_jsScripts so the
      * run sites can bracket readyState per script flavour (see the member). */
     m_jsScriptAsync = scriptAsync;
-    /* EWEB_SCRIPTDUMP: final queue order with per-slot async/defer flags and
-     * src, so ordering hypotheses can be checked against the real queue. */
-    if(m_jsEnabled && ::getenv("EWEB_SCRIPTDUMP") != nullptr) {
-        for(size_t i = 0; i < m_jsScripts.size(); ++i)
-            fprintf(stderr, "[SQ] i=%zu a=%d d=%d id=%s src=%s\n", i,
-                    (int)(i < scriptAsync.size() ? scriptAsync[i] : 0),
-                    (int)(i < m_jsScriptDeferred.size() ? m_jsScriptDeferred[i] : 0),
-                    m_jsScriptIds[i].c_str(), m_jsScriptSrcs[i].c_str());
-    }
     /* Mark each slot ready/pending: an external <script src> starts pending and
      * is filled when its EWEB_TASK_SCRIPT fetch lands; inline bodies are ready
      * now. extract_scripts keeps m_jsScriptSrcs the same length as m_jsScripts. */
     m_jsScriptDone.assign(m_jsScripts.size(), 1);
     m_jsScriptRan.assign(m_jsScripts.size(), 0);
+    /* The combo-split loop below inserts into EVERY parallel vector at
+     * begin()+(i+k); ComboBase/End were only cleared above, so inserting at
+     * a nonzero position into the empty vector ran past end() and memmove'd
+     * from NULL (Dec-9 amap generation: /??AWSC combo at slot 1, sig=11
+     * addr=-0x20 in vector<int>::insert). Size them with the rest here; the
+     * post-loop assign still normalises every slot to -1. */
+    m_jsScriptComboBase.assign(m_jsScripts.size(), -1);
+    m_jsScriptComboEnd.assign(m_jsScripts.size(), -1);
     for(size_t i = 0; i < m_jsScriptSrcs.size() && i < m_jsScriptDone.size(); ++i) {
         if(!m_jsScriptSrcs[i].empty()) m_jsScriptDone[i] = 0;
     }
@@ -5430,6 +5634,16 @@ bool EWebEngine::loadHtmlContent(const std::string& content)
         /* CDN combo ("/??a,b,c"): one slot per component so a watchdog cut on a
          * hanging middle component cannot discard the ones after it. */
         std::vector<std::string> parts = ewebSplitComboUrl(abs);
+        /* EWEB_COMBODBG (temp): the Dec-9 amap page generation crashes inside
+         * the combo-split vector inserts (memmove src=NULL). Log the parallel
+         * vector sizes and the insert position to find the misalignment. */
+        if(::getenv("EWEB_COMBODBG") != nullptr)
+            fprintf(stderr, "[combodbg] i=%zu parts=%zu srcs=%zu scripts=%zu ids=%zu defer=%zu async=%zu done=%zu ran=%zu cb=%zu ce=%zu url=%.100s\n",
+                    i, parts.size(), m_jsScriptSrcs.size(), m_jsScripts.size(),
+                    m_jsScriptIds.size(), m_jsScriptDeferred.size(),
+                    m_jsScriptAsync.size(), m_jsScriptDone.size(),
+                    m_jsScriptRan.size(), m_jsScriptComboBase.size(),
+                    m_jsScriptComboEnd.size(), abs.c_str());
         m_jsScriptSrcs[i] = parts[0];
         for(size_t k = 1; k < parts.size(); ++k) {
             m_jsScriptSrcs.insert(m_jsScriptSrcs.begin() + (long)(i + k), parts[k]);

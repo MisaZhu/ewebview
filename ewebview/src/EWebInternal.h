@@ -163,6 +163,10 @@ static const uint32_t kJsPostSwapSkeletonBudgetMs = 180000;
  * budgets and stay unscaled. EWEB_JS_BUDGET_SCALE=<n> overrides the probe. */
 uint32_t jsBudgetScale();
 void jsBudgetClockRegister(uint64_t (*tic)(void*), void* ud);
+/* True when the URL names a telemetry/analytics bundle the script runner
+ * skips or deprioritises (EWebJs.cc); used by taskPriorityFor to keep such
+ * fetches off the render-critical bandwidth. */
+bool jsUrlIsTelemetryBundle(const std::string& url);
 #define EWEB_JS_BUDGET(ms) ((uint32_t)(ms) * jsBudgetScale())
 
 /* Visible non-whitespace characters at or above which the blank-shell probe
@@ -230,6 +234,16 @@ static const uint64_t kStyleBudgetIdleMs   = 25;
  * down, so the pool shrinks back to zero once a page's fetches drain. */
 static const int      kTaskPoolMax         = 32;
 static const uint32_t kTaskIdleExitMs      = 4000;
+/* Concurrent in-flight SCRIPT fetches (browser-style connection window).
+ * The whole boot burst handshaking at once inflated every request 5-10x
+ * (see taskClaimableLocked); 6 overlaps the CDN round trips without the
+ * thundering-herd TLS cost. */
+static const int      kTaskScriptInflightMax = 6;
+/* Per-host script window. The alicdn CDN edges cap aggregate per-host
+ * throughput (~670 KB/s measured, curl identical), so extra same-host
+ * connections only split the pipe and delay the ordered queue's head;
+ * one in flight per host lands each next blocker earliest. */
+static const int      kTaskScriptPerHostMax  = 1;
 
 /* Download claim priority (higher wins in getTaskLocked). Render-blocking
  * documents/sheets/scripts/fonts and the images a reader can see must not
@@ -755,6 +769,7 @@ public:
     static void  jsElOffsetParentOrigin(void* ctx, void* el, int* x, int* y);
     static void* jsElFromPoint(void* ctx, int x, int y);
     static void  jsElGetClientSize(void* ctx, void* el, int* w, int* h);
+    static void  jsElGetClientOffset(void* ctx, void* el, int* left, int* top);
     static void  jsGetScroll(void* ctx, int* x, int* y);
     static void  jsGetDocumentSize(void* ctx, int* w, int* h);
     static char* jsElGetStyle(void* ctx, void* el, const char* prop);
@@ -1241,6 +1256,10 @@ public:
      * document.currentScript, which security SDKs use to insert their loader
      * next to themselves. */
     std::string                 m_jsCurScriptUrl;
+    /* Run-queue index of the body in flight (-1 = none): lets currentScript
+     * find the kept-in-DOM element of an INLINE script (empty src URL) by its
+     * original id, so getAttribute('data-*') on it works (amap SDK starter). */
+    int                         m_jsCurScriptIdx = -1;
     /* Absolute URL backing vm->cur_module_spec while a top-level script runs
      * (see jsSetModuleBase); stable storage the VM points into. */
     std::string                 m_jsModuleBase;

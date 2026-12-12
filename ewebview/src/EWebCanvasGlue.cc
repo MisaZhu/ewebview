@@ -110,6 +110,12 @@ static void jsCanvasFillRect(void* ctx, void* canvas, int x, int y, int w, int h
     if(cv) cv->fillRect(x, y, w, h, color);
 }
 
+static void jsCanvasClearRect(void* ctx, void* canvas, int x, int y, int w, int h)
+{
+    (void)ctx; EWebCanvas* cv = (EWebCanvas*)canvas;
+    if(cv) cv->clearRect(x, y, w, h);
+}
+
 static void jsCanvasStrokeRect(void* ctx, void* canvas, int x, int y, int w, int h, int lw, uint32_t color)
 {
     (void)ctx; EWebCanvas* cv = (EWebCanvas*)canvas;
@@ -360,6 +366,20 @@ void* EWebEngine::jsCanvasBitmapFromElement(void* ctx, void* el)
 
 EWebCanvas* EWebEngine::getOrCreateCanvas(const std::string& id, int w, int h)
 {
+    /* Negative dims mean LOOKUP ONLY: resolve an existing backing store, never
+     * create one and never resize. This matters because an id hit used to call
+     * resize() unconditionally, and EWebCanvas::resize resets the bitmap even
+     * when the size is unchanged - which is required for the width/height
+     * setters (spec: every assignment resets the bitmap) but is destructive for
+     * the read-only paths that merely need the handle. texImage2D(canvas) went
+     * through here to resolve its upload source and therefore WIPED the atlas it
+     * was about to upload, so every SDF glyph the page had drawn was cleared
+     * before a single texel was read. */
+    if(w < 0 && h < 0) {
+        for(size_t i = 0; i < m_jsCanvases.size(); ++i)
+            if(m_jsCanvases[i] != nullptr && m_jsCanvases[i]->id() == id) return m_jsCanvases[i];
+        return nullptr;
+    }
     for(size_t i = 0; i < m_jsCanvases.size(); ++i) {
         if(m_jsCanvases[i] != nullptr && m_jsCanvases[i]->id() == id) {
             /* Same id, new dims: the canvas.width/height setters re-enter
@@ -497,6 +517,7 @@ void EWebEngine::registerCanvasNatives(struct st_vm* vm)
     cb.bitmap_data           = jsCanvasBitmapData;
     /* Drawing primitives -> EWebCanvas methods (port gfx/font tables) */
     cb.fill_rect             = jsCanvasFillRect;
+    cb.clear_rect            = jsCanvasClearRect;
     cb.stroke_rect           = jsCanvasStrokeRect;
     cb.draw_line             = jsCanvasDrawLine;
     cb.fill_circle           = jsCanvasFillCircle;

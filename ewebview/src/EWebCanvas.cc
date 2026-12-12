@@ -11,8 +11,73 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
 
 namespace eweb {
+
+/* EWEB_CVRSZ / EWEB_CVPX (temp): the SDF atlas is a 4096x4096 canvas that the
+ * page fills with 565 putImageData calls and then uploads as a GL texture, but
+ * both the page-side readback and the upload see an all-zero bitmap. An in-page
+ * self-test proved the Canvas 2D round-trip is correct at every size up to
+ * 4096x4096 and that putImageData correctly ignores clip, so the remaining
+ * suspects are the two places that can WIPE a populated bitmap: a width/height
+ * assignment (resize resets the bitmap even at an unchanged size, per spec) and
+ * clearRect. Neither is observable from JS - Object.getOwnPropertyDescriptor on
+ * a canvas element throws under mario, which is why the probe lives here.
+ * EWEB_CVPX counts the writes/reads that actually reach the backing store of a
+ * >=2048-wide canvas, so "the page wrote 565 glyphs" and "the engine stored
+ * them" can be told apart instead of inferred from the atlas looking empty. */
+static long long cv_now()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);   /* same base as Date.now(), so JS-side
+                                           * timestamps line up with these */
+    return (long long)ts.tv_sec * 1000 + (long long)(ts.tv_nsec / 1000000);
+}
+struct cvst_t {
+    char id[48];
+    int w, h;
+    unsigned long long nw, nr;   /* writes / reads that reached the backing store */
+    int wx0, wy0, wx1, wy1;      /* first and last written coordinate */
+    long long t0, t1;            /* first / last write, CLOCK_REALTIME ms */
+};
+static cvst_t cvst[24];
+static int cvst_n = 0;
+static cvst_t* cvst_get(const std::string& id, int w, int h)
+{
+    for(int i = 0; i < cvst_n; ++i)
+        if(id == cvst[i].id) { cvst[i].w = w; cvst[i].h = h; return &cvst[i]; }
+    if(cvst_n >= 24) return &cvst[23];
+    cvst_t* e = &cvst[cvst_n++];
+    snprintf(e->id, sizeof(e->id), "%s", id.c_str());
+    e->w = w; e->h = h; e->nw = 0; e->nr = 0;
+    e->wx0 = e->wy0 = e->wx1 = e->wy1 = -1; e->t0 = e->t1 = 0;
+    return e;
+}
+static void cvst_dump()
+{
+    for(int i = 0; i < cvst_n; ++i)
+        fprintf(stderr, "[cvst] #%d id=%s %dx%d nw=%llu nr=%llu w0=(%d,%d) w1=(%d,%d) t0=%lld t1=%lld\n",
+                i, cvst[i].id, cvst[i].w, cvst[i].h, cvst[i].nw, cvst[i].nr,
+                cvst[i].wx0, cvst[i].wy0, cvst[i].wx1, cvst[i].wy1,
+                cvst[i].t0, cvst[i].t1);
+}
+static bool cvrsz_on()
+{
+    static int v = -1;
+    if(v < 0) v = (getenv("EWEB_CVRSZ") != nullptr) ? 1 : 0;
+    return v == 1;
+}
+static bool cvpx_on()
+{
+    static int v = -1;
+    if(v < 0) {
+        v = (getenv("EWEB_CVPX") != nullptr) ? 1 : 0;
+        if(v == 1) atexit(cvst_dump);
+    }
+    return v == 1;
+}
 
 /* ==================================================================
  * Lifecycle
@@ -28,16 +93,37 @@ EWebCanvas::EWebCanvas(const eweb_port_t* port, const std::string& id, int w, in
     m_bmp = m_port->gfx.surface_new(m_port->gfx.ud, m_w, m_h);
     if(m_bmp != nullptr && m_port->gfx.surface_clear)
         m_port->gfx.surface_clear(m_port->gfx.ud, m_bmp, 0x00000000u);   /* transparent: canvas starts empty per HTML */
+    if(cvrsz_on())
+        fprintf(stderr, "[cvrsz] t=%lld new id=%s %dx%d bmp=%p\n",
+                cv_now(), m_id.c_str(), m_w, m_h, (void*)m_bmp);
 }
 
 void EWebCanvas::resize(int w, int h)
 {
     if(w <= 0) w = 300;   /* HTML canvas default */
     if(h <= 0) h = 150;
-    if(w == m_w && h == m_h) return;
     if(m_port->gfx.surface_new == nullptr) return;
+    if(cvrsz_on())
+        fprintf(stderr, "[cvrsz] t=%lld resize id=%s %dx%d cur=%dx%d same=%d bmp=%p\n",
+                cv_now(), m_id.c_str(), w, h, m_w, m_h, (w == m_w && h == m_h) ? 1 : 0, (void*)m_bmp);
+    if(w == m_w && h == m_h) {
+        /* The spec resets the bitmap on EVERY width/height assignment, not only
+         * when the size changes. Returning early here left the previous ink in
+         * place, so code that reuses one canvas per glyph and relies on the
+         * reset to drop the previous glyph (tiny-sdf, which reads each glyph
+         * back with getImageData) read back every glyph drawn so far.
+         * Only the bitmap is reset: the 2D context state (font, transform,
+         * styles, clip) is deliberately left alone, because resetting it here
+         * would silently discard a font the caller set before the resize. */
+        if(m_bmp != nullptr && m_port->gfx.surface_clear)
+            m_port->gfx.surface_clear(m_port->gfx.ud, m_bmp, 0x00000000u);
+        return;
+    }
     eweb_surface_t* nb = m_port->gfx.surface_new(m_port->gfx.ud, w, h);
-    if(nb == nullptr) return;
+    if(nb == nullptr) {
+        if(cvrsz_on()) fprintf(stderr, "[cvrsz] resize FAIL id=%s %dx%d\n", m_id.c_str(), w, h);
+        return;
+    }
     if(m_port->gfx.surface_clear)
         m_port->gfx.surface_clear(m_port->gfx.ud, nb, 0x00000000u);
     if(m_bmp != nullptr && m_port->gfx.surface_free)
@@ -102,6 +188,23 @@ void EWebCanvas::fillRect(int x, int y, int w, int h, uint32_t color)
 {
     if(m_bmp == nullptr || m_port->gfx.fill_rect == nullptr) return;
     m_port->gfx.fill_rect(m_port->gfx.ud, m_bmp, x, y, w, h, color);
+}
+
+void EWebCanvas::clearRect(int x, int y, int w, int h)
+{
+    if(m_bmp == nullptr || w <= 0 || h <= 0) return;
+    if(cvrsz_on())
+        fprintf(stderr, "[cvrsz] t=%lld clear id=%s x=%d y=%d %dx%d\n",
+                cv_now(), m_id.c_str(), x, y, w, h);
+    if(m_port->gfx.clear_rect != nullptr) {
+        m_port->gfx.clear_rect(m_port->gfx.ud, m_bmp, x, y, w, h);
+        return;
+    }
+    /* No erase primitive on this port: set_pixel writes the word verbatim (see
+     * ek_set_pixel), so a zero word is a real erase - just without clip
+     * support, which fill_rect would have honoured. */
+    for(int yy = y; yy < y + h; ++yy)
+        for(int xx = x; xx < x + w; ++xx) setPixel(xx, yy, 0x00000000u);
 }
 
 /* gfx.rect draws a 1px outline only, so compose the lw-wide border from 4
@@ -205,6 +308,12 @@ void EWebCanvas::strokeBezier(int x0, int y0, int cx1, int cy1, int cx2, int cy2
 void EWebCanvas::setPixel(int x, int y, uint32_t color)
 {
     if(m_bmp == nullptr || m_port->gfx.set_pixel == nullptr) return;
+    if(cvpx_on()) {
+        cvst_t* e = cvst_get(m_id, m_w, m_h);
+        e->nw++;
+        if(e->nw == 1) { e->wx0 = x; e->wy0 = y; e->t0 = cv_now(); }
+        e->wx1 = x; e->wy1 = y; e->t1 = cv_now();
+    }
     m_port->gfx.set_pixel(m_port->gfx.ud, m_bmp, x, y, color);
 }
 
@@ -212,6 +321,7 @@ uint32_t EWebCanvas::getPixel(int x, int y) const
 {
     ensureSync();   /* pending WebGL draws must land before any readback */
     if(m_bmp == nullptr || m_port->gfx.get_pixel == nullptr) return 0;
+    if(cvpx_on()) { cvst_t* e = cvst_get(m_id, m_w, m_h); e->nr++; }
     return m_port->gfx.get_pixel(m_port->gfx.ud, m_bmp, x, y);
 }
 

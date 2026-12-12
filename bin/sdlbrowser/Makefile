@@ -64,8 +64,9 @@ LIBS = -lewebview -lsvg -lplutovg -llitehtml -lmario_jsn -leasm -lwebp -ltinyhtt
        $(SDL2_LIBS) -lm -lpthread -lz
 
 # macOS appearance detection (AppleInterfaceStyle) uses CoreFoundation.
+# Foundation/Security: the SDL2 port's TLS 1.3 fallback (NSURLSession).
 ifeq ($(shell uname -s),Darwin)
-LIBS += -framework CoreFoundation
+LIBS += -framework CoreFoundation -framework Foundation -framework Security
 endif
 
 OBJS = $(ARCH)/main.o $(ARCH)/compat.o

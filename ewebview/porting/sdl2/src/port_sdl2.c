@@ -51,6 +51,9 @@
  */
 
 #include <ewebview_port.h>
+#ifdef __APPLE__
+#include "port_sdl2_apple.h"   /* TLS 1.3 fallback transport (NSURLSession) */
+#endif
 
 /* ---- SDL2 core + companion libraries ------------------------------ */
 #include <SDL.h>
@@ -111,8 +114,14 @@ typedef struct {
     svg_doc_t*    svg_doc;
     SDL_Surface*  svg_cache;
     int           svg_cache_w, svg_cache_h;
+    /* Liveness tag: frame handles can outlive their pool slot when the engine
+     * frees a frame the embedder still holds (b->frame UAF). Every accessor
+     * checks this before dereferencing surf, turning a wild-pointer crash
+     * into a skipped frame. Cleared on free so double-frees are caught too. */
+    uint32_t      magic;
 } sdl_surf_t;
 
+#define SURF_MAGIC 0x53555246u   /* "SURF" */
 #define S(h)  ((sdl_surf_t*)(h))
 #define SH(p) ((eweb_surface_t*)(p))
 
@@ -301,10 +310,19 @@ static eweb_surface_t* ek_surface_new(void* ud, int w, int h) {
 
     s = (sdl_surf_t*)calloc(1, sizeof(*s));
     if(!s) { SDL_DestroyRenderer(rend); SDL_FreeSurface(surf); return NULL; }
+    s->magic = SURF_MAGIC;
     s->surf = surf;
     s->rend = rend;
     s->lw = w; s->lh = h; s->dpr = g_dpr;
     return SH(s);
+}
+
+/* Liveness guard: a stale handle means the core
+ * handed out a frame after freeing it (or freed it twice); refuse the
+ * operation instead of dereferencing freed memory. */
+static int surf_stale(sdl_surf_t* s, const char* op, void* h) {
+    if(s->magic == SURF_MAGIC) return 0;
+    return 1;
 }
 
 static void ek_surface_free(void* ud, eweb_surface_t* h) {
@@ -312,6 +330,8 @@ static void ek_surface_free(void* ud, eweb_surface_t* h) {
     (void)ud;
     if(!h) return;
     s = S(h);
+    if(surf_stale(s, "free", h)) return;   /* double free: already released */
+    s->magic = 0;
     if(s->rend) SDL_DestroyRenderer(s->rend);
     if(s->svg_cache) SDL_FreeSurface(s->svg_cache);
     if(s->svg_doc) svg_doc_free(s->svg_doc);
@@ -324,6 +344,7 @@ static void ek_surface_dims(void* ud, eweb_surface_t* h, int* w, int* hh) {
     (void)ud;
     if(!h) { if(w) *w = 0; if(hh) *hh = 0; return; }
     s = S(h);
+    if(surf_stale(s, "dims", h)) { if(w) *w = 0; if(hh) *hh = 0; return; }
     /* LOGICAL pixels: this is the coordinate space the core lays out and draws
      * in (frame-pool revalidation, cache strip heights, image intrinsic size).
      * The device-pixel buffer size lives in surf->w/h and is what
@@ -337,6 +358,7 @@ static uint32_t* ek_surface_pixels(void* ud, eweb_surface_t* h, int* w, int* hh)
     (void)ud;
     if(!h) { if(w) *w = 0; if(hh) *hh = 0; return NULL; }
     s = S(h);
+    if(surf_stale(s, "pixels", h)) { if(w) *w = 0; if(hh) *hh = 0; return NULL; }
     if(!s->surf) { if(w) *w = 0; if(hh) *hh = 0; return NULL; }
     /* The renderer writes straight through to surf->pixels (software backend,
      * no batching), so handing out the raw pointer is safe. Callers that
@@ -352,7 +374,9 @@ static uint32_t* ek_surface_pixels(void* ud, eweb_surface_t* h, int* w, int* hh)
  * to the window renderer with no copy. */
 static void* ek_surface_native(void* ud, eweb_surface_t* h) {
     (void)ud;
-    return h ? (void*)S(h)->surf : NULL;
+    if(!h) return NULL;
+    if(surf_stale(S(h), "native", h)) return NULL;
+    return (void*)S(h)->surf;
 }
 
 static void ek_surface_clear(void* ud, eweb_surface_t* h, uint32_t color) {
@@ -416,6 +440,23 @@ static void ek_fill_rect(void* ud, eweb_surface_t* h, int x, int y, int w, int h
         boxRGBA(s->rend, (Sint16)X, (Sint16)Y,
                 (Sint16)(X + W - 1), (Sint16)(Y + H - 1), cr, cg, cb, ca);
     }
+}
+
+/* clearRect: REPLACE the rect with fully transparent pixels. fill_rect cannot
+ * do this - it src-over blends, and blending a zero-alpha word leaves the
+ * destination untouched, so ctx.clearRect() was a silent no-op. SDL_FillRect
+ * writes the word verbatim (alpha byte included) and honours surf->clip_rect,
+ * which is exactly the clip semantics clearRect needs. */
+static void ek_clear_rect(void* ud, eweb_surface_t* h, int x, int y, int w, int hh) {
+    sdl_surf_t* s;
+    SDL_Rect r;
+    (void)ud;
+    if(!h) return;
+    s = S(h);
+    if(!s->surf) return;
+    r.x = sdl2_sp(s, x); r.y = sdl2_sp(s, y);
+    r.w = sdl2_sp(s, w); r.h = sdl2_sp(s, hh);
+    SDL_FillRect(s->surf, &r, 0x00000000u);
 }
 
 static void ek_rect(void* ud, eweb_surface_t* h, int x, int y, int w, int hh, uint32_t color) {
@@ -2178,6 +2219,7 @@ static eweb_surface_t* ek_image_decode(void* ud, const uint8_t* data, int size) 
             if(argb) {
                 s = (sdl_surf_t*)calloc(1, sizeof(*s));
                 if(!s) { SDL_FreeSurface(argb); svg_doc_free(doc); return NULL; }
+                s->magic = SURF_MAGIC;
                 s->surf = argb;
                 s->rend = NULL;   /* decoded images are blit sources only */
                 /* Natural-pixel buffer: intrinsic size == pixel size, no HiDPI
@@ -2228,6 +2270,7 @@ static eweb_surface_t* ek_image_decode(void* ud, const uint8_t* data, int size) 
      * drawing paths NULL-check s->rend before touching it. */
     s = (sdl_surf_t*)calloc(1, sizeof(*s));
     if(!s) { SDL_FreeSurface(argb); return NULL; }
+    s->magic = SURF_MAGIC;
     s->surf = argb;
     s->rend = NULL;
     /* Natural-pixel buffer: intrinsic size == pixel size, no HiDPI scaling. */
@@ -2247,6 +2290,13 @@ typedef struct {
     TinyHttpsResponse* response;
     eweb_http_header_t* headers;
     uint8_t* decoded;   /* inflate()d body copy; owns the buffer resp->body aliases */
+    /* Apple TLS fallback ownership (response == NULL on that path): the
+     * body/header strings/error text are malloc()d by port_sdl2_apple.m
+     * instead of being borrowed from a BearSSL response. */
+    uint8_t* body_copy;
+    char* errbuf;
+    char** strings;
+    int string_count;
 } sdl_http_t;
 
 /* Inflate a gzip/zlib-wrapped HTTP body. CDNs (g.alicdn.com in particular)
@@ -2319,6 +2369,55 @@ static const char* ek_url_sanitize(const char* url, char* buf, size_t cap) {
     return buf;
 }
 
+/* Per-host certificate exceptions: the core calls set_insecure after the
+ * user clicks "continue anyway" on the load-error interstitial; download
+ * workers consult the set per request. Written on the engine thread, read
+ * on workers -> SDL mutex, created once at port wire-up. */
+static SDL_mutex* s_insec_mutex = NULL;
+static char s_insec_hosts[16][256];
+static int s_insec_count = 0;
+
+static void ek_net_set_insecure(void* ud, const char* host, int on) {
+    (void)ud;
+    if(host == NULL || host[0] == 0 || s_insec_mutex == NULL) return;
+    SDL_LockMutex(s_insec_mutex);
+    int i;
+    for(i = 0; i < s_insec_count; i++)
+        if(strcasecmp(s_insec_hosts[i], host) == 0) break;
+    if(on) {
+        if(i == s_insec_count && s_insec_count < 16) {
+            snprintf(s_insec_hosts[s_insec_count], sizeof(s_insec_hosts[0]),
+                     "%s", host);
+            s_insec_count++;
+        }
+    } else if(i < s_insec_count) {
+        memmove(&s_insec_hosts[i], &s_insec_hosts[i + 1],
+                (size_t)(s_insec_count - i - 1) * sizeof(s_insec_hosts[0]));
+        s_insec_count--;
+    }
+    SDL_UnlockMutex(s_insec_mutex);
+}
+
+/* True when the url's host carries a certificate exception. */
+static bool ek_url_host_insecure(const char* url) {
+    const char* h = strstr(url, "://");
+    if(h == NULL || s_insec_mutex == NULL) return false;
+    h += 3;
+    const char* e = h;
+    while(*e && *e != '/' && *e != ':' && *e != '?' && *e != '#') e++;
+    size_t n = (size_t)(e - h);
+    if(n == 0 || n >= sizeof(s_insec_hosts[0])) return false;
+    char host[256];
+    memcpy(host, h, n);
+    host[n] = '\0';
+    bool found = false;
+    SDL_LockMutex(s_insec_mutex);
+    for(int i = 0; i < s_insec_count; i++)
+        if(strcasecmp(s_insec_hosts[i], host) == 0) { found = true; break; }
+    SDL_UnlockMutex(s_insec_mutex);
+    return found;
+}
+
 static bool ek_net_request(void* ud, const char* url, const char* method,
                            const char* req_body, int req_body_size,
                            const eweb_http_header_t* req_headers, int req_header_count,
@@ -2328,9 +2427,70 @@ static bool ek_net_request(void* ud, const char* url, const char* method,
     sdl_http_t* st;
     int i, n, body_size, attempt;
     const char* body;
+    /* EWEB_NET_REPLAY target. Function scope on purpose: `url` is repointed at
+     * this buffer and stays live for the whole call. Declaring it inside the
+     * rewrite block below left `url` dangling the moment the block closed, and
+     * the client then parsed whatever the dead frame still held - observed as
+     * the replay server receiving "GET / HTTP/1.1" with the whole /u/<encoded>
+     * path gone. Stack, not static: the download worker pool and the engine
+     * thread call this concurrently. */
+    char replay_url[16384];
     (void)ud;
     if(!url || !resp) return false;
     memset(resp, 0, sizeof(*resp));
+
+    /* Certificate exception check uses the ORIGINAL url: the replay gate
+     * below may rewrite the transport target to a local http server. */
+    const bool insec = ek_url_host_insecure(url);
+
+    /* EWEB_NET_REPLAY (temp): send every http(s) request to a local
+     * record/replay server instead of the live origin, so tile arrival timing
+     * stops dominating content_ms. Measured before this existed: the same
+     * binary and the same URL gave content_ms 20100 / 26125 / 28111 / 30111 /
+     * 32127 / 32143 across consecutive runs - a 12 s spread that makes every
+     * single-run A/B unreadable.
+     *
+     * Only the TRANSPORT TARGET changes. The core still hands us the original
+     * url and still scopes cookies / redirects against it (it built the
+     * Cookie: header for that url and it re-scopes Set-Cookie per hop), so
+     * replaying the recorded bytes for that url keeps the cookie jar, the
+     * redirect chain and the gzip handling exactly as they were.
+     *
+     * The whole original url is percent-encoded into ONE path segment, so the
+     * replay server recovers it verbatim and its own query string cannot be
+     * confused with the origin's. A url too long to encode falls through to
+     * the live origin and says so, rather than silently truncating. */
+    {
+        const char* rb = getenv("EWEB_NET_REPLAY");
+        if(rb != NULL && rb[0] != 0 &&
+           (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0)) {
+            static const char hex[] = "0123456789ABCDEF";
+            size_t bl = strlen(rb);
+            size_t need = bl + 3 + (strlen(url) * 3) + 1;
+            if(need > sizeof(replay_url)) {
+                fprintf(stderr, "[replay] SKIP too long (%zu) url=%.120s\n",
+                        need, url);
+            } else {
+                size_t o = 0;
+                memcpy(replay_url, rb, bl); o = bl;
+                replay_url[o++] = '/'; replay_url[o++] = 'u'; replay_url[o++] = '/';
+                for(const char* p = url; *p; p++) {
+                    unsigned char c = (unsigned char)*p;
+                    int keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                               (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                               c == '.' || c == '~';
+                    if(keep) replay_url[o++] = (char)c;
+                    else {
+                        replay_url[o++] = '%';
+                        replay_url[o++] = hex[c >> 4];
+                        replay_url[o++] = hex[c & 0xF];
+                    }
+                }
+                replay_url[o] = '\0';
+                url = replay_url;
+            }
+        }
+    }
 
     /* Transient TLS failures (a CDN edge whose certificate does not cover the
      * requested name - BR_ERR_X509_BAD_SERVER_NAME - or a handshake aborted by
@@ -2347,6 +2507,7 @@ static bool ek_net_request(void* ud, const char* url, const char* method,
         request = NewHttpsRequest(ek_url_sanitize(url, safe, sizeof(safe)));
     }
     if(!request) return false;
+    if(insec) HttpsRequestSetInsecure(request, 1);
 
     /* WeChat login checkLogin is a ~35s server-held long poll. libtinyhttpsc's
      * connection_timeout also drives SO_RCVTIMEO, so a 10s ceiling aborts the
@@ -2412,6 +2573,49 @@ static bool ek_net_request(void* ud, const char* url, const char* method,
     }
     if(!response) return false;
 
+#ifdef __APPLE__
+    /* TLS 1.3-only origins answer BearSSL's (<= TLS 1.2) ClientHello with
+     * fatal alert protocol_version, so no certificate trust setting can
+     * save that handshake. Retry through the platform stack, which speaks
+     * TLS 1.3 and honours the per-host exception via `insec`. */
+    if(HttpsResponseError(response) && strncmp(url, "https://", 8) == 0) {
+        const char* em = HttpsResponseGetErrorMsg(response);
+        if(em != NULL && strstr(em, "tls handshake") != NULL) {
+            eweb_apple_http_t ar;
+            memset(&ar, 0, sizeof(ar));
+            if(eweb_apple_net_request(url, method, req_body, req_body_size,
+                                      req_headers, req_header_count,
+                                      insec ? 1 : 0, &ar)) {
+                HttpsResponseFree(response);
+                response = NULL;
+                st = (sdl_http_t*)calloc(1, sizeof(sdl_http_t));
+                if(!st) {
+                    for(i = 0; i < ar.string_count; i++) free(ar.strings[i]);
+                    free(ar.strings);
+                    free(ar.headers);
+                    free(ar.body);
+                    free(ar.error_msg);
+                    return false;
+                }
+                st->headers      = ar.headers;
+                st->body_copy    = ar.body;
+                st->strings      = ar.strings;
+                st->string_count = ar.string_count;
+                st->errbuf       = ar.error_msg;
+                resp->headers      = ar.headers;
+                resp->header_count = ar.header_count;
+                resp->status       = ar.status;
+                resp->error        = ar.error;
+                resp->error_msg    = ar.error_msg;
+                resp->body         = ar.body;
+                resp->body_size    = ar.body_size;
+                resp->native       = st;
+                goto have_response;
+            }
+        }
+    }
+#endif
+
     st = (sdl_http_t*)calloc(1, sizeof(sdl_http_t));
     if(!st) { HttpsResponseFree(response); return false; }
     st->response = response;
@@ -2436,6 +2640,7 @@ static bool ek_net_request(void* ud, const char* url, const char* method,
     body = HttpsResponseReadBody(response, &body_size);
     resp->status    = HttpsResponseGetStatusCode(response);
     resp->error     = HttpsResponseError(response);
+    resp->error_msg = resp->error ? HttpsResponseGetErrorMsg(response) : NULL;
     /* DIAG (temp, EWEB_NETDBG): transport-level failure reason (status -1). */
     if(resp->error && getenv("EWEB_NETDBG") != NULL) {
         const char* em = HttpsResponseGetErrorMsg(response);
@@ -2454,6 +2659,8 @@ static bool ek_net_request(void* ud, const char* url, const char* method,
                         st->headers[i].value ? st->headers[i].value : "");
         }
     }
+have_response:
+    n = resp->header_count;
     /* Compressed payload? Inflate into a port-owned buffer and hand THAT to
      * the core; the Content-Encoding header is rewritten to identity so the
      * (key,value) index stays truthful about the bytes we now expose. */
@@ -2526,6 +2733,10 @@ static void ek_net_free_response(void* ud, eweb_http_response_t* resp) {
     st = (sdl_http_t*)resp->native;
     if(st) {
         if(st->decoded) free(st->decoded);
+        if(st->body_copy) free(st->body_copy);
+        if(st->errbuf) free(st->errbuf);
+        for(int i = 0; i < st->string_count; i++) free(st->strings[i]);
+        free(st->strings);
         if(st->headers) free(st->headers);
         if(st->response) HttpsResponseFree(st->response);
         free(st);
@@ -2682,6 +2893,7 @@ void eweb_port_sdl2(eweb_port_t* port, void* ud) {
     port->gfx.surface_set_clip  = ek_surface_set_clip;
     port->gfx.surface_unset_clip= ek_surface_unset_clip;
     port->gfx.fill_rect         = ek_fill_rect;
+    port->gfx.clear_rect        = ek_clear_rect;
     port->gfx.rect              = ek_rect;
     port->gfx.line              = ek_line;
     port->gfx.wline             = ek_wline;
@@ -2718,6 +2930,8 @@ void eweb_port_sdl2(eweb_port_t* port, void* ud) {
     port->net.free_response    = ek_net_free_response;
     port->net.read_file        = ek_net_read_file;
     port->net.resolve_resource = ek_net_resolve_resource;
+    port->net.set_insecure     = ek_net_set_insecure;
+    if(s_insec_mutex == NULL) s_insec_mutex = SDL_CreateMutex();
 
     port->clock.ud       = ud;
     port->clock.tic_ms   = ek_clock_tic_ms;

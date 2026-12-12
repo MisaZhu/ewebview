@@ -205,6 +205,11 @@ void js_web_callbacks_init(js_web_callbacks_t* cb);
  * Returns false when vm is NULL or the DOM bridge is missing. */
 bool js_register_web_natives(vm_t* vm, const js_web_callbacks_t* cb);
 
+/* True while a JS-marked engine-scheduled compute lease (__ewebCompute native)
+ * is live: the embedder's spin-cut watchdog must exempt the current run, the
+ * same way it exempts worker dispatch. The lease expires on its own. */
+bool js_web_compute_exempt(void);
+
 /* Drain completed async-fetch jobs and settle their promises on the VM thread.
  * Call from the engine loop (bracketed by jsVmEnter/jsVmExit) after timer poll.
  * Returns the number of promises settled (0 when idle or no async fetch). */
