@@ -73,3 +73,4 @@ _scratch*/
 .temp*
 .tmp*
 litehtml/aarch64/.hw-current
+.qoder_shots/

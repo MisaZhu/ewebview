@@ -11228,6 +11228,77 @@ typedef struct {
  */
 extern const br_x509_class br_x509_minimal_vtable;
 
+/* Insecure ("continue anyway") X.509 engine: delegates every call to the
+ * minimal engine but accepts a chain whose only failure is NOT_TRUSTED
+ * (self-signed / unknown CA). The minimal engine still decodes the
+ * end-entity public key in that case (xm_get_pkey returns it for
+ * NOT_TRUSTED), so the handshake can complete. Installed ONLY when the
+ * embedder explicitly opted in for the host after a certificate warning
+ * interstitial; normal requests keep full verification. */
+typedef struct {
+    const br_x509_class *vtable;
+    br_x509_minimal_context min;
+} br_x509_insecure_context;
+
+static const br_x509_class br_x509_insecure_vtable;
+
+static void
+insec_start_chain(const br_x509_class **ctx, const char *server_name)
+{
+    br_x509_insecure_context *cc = (br_x509_insecure_context *)(void *)ctx;
+    cc->vtable = &br_x509_insecure_vtable;
+    br_x509_minimal_vtable.start_chain(&cc->min.vtable, server_name);
+}
+
+static void
+insec_start_cert(const br_x509_class **ctx, uint32_t length)
+{
+    br_x509_insecure_context *cc = (br_x509_insecure_context *)(void *)ctx;
+    br_x509_minimal_vtable.start_cert(&cc->min.vtable, length);
+}
+
+static void
+insec_append(const br_x509_class **ctx, const unsigned char *buf, size_t len)
+{
+    br_x509_insecure_context *cc = (br_x509_insecure_context *)(void *)ctx;
+    br_x509_minimal_vtable.append(&cc->min.vtable, buf, len);
+}
+
+static void
+insec_end_cert(const br_x509_class **ctx)
+{
+    br_x509_insecure_context *cc = (br_x509_insecure_context *)(void *)ctx;
+    br_x509_minimal_vtable.end_cert(&cc->min.vtable);
+}
+
+static unsigned
+insec_end_chain(const br_x509_class **ctx)
+{
+    br_x509_insecure_context *cc = (br_x509_insecure_context *)(void *)ctx;
+    unsigned r = br_x509_minimal_vtable.end_chain(&cc->min.vtable);
+    /* Keep min.err == NOT_TRUSTED so get_pkey still hands out the key. */
+    if(r == BR_ERR_X509_NOT_TRUSTED) return 0;
+    return r;
+}
+
+static const br_x509_pkey *
+insec_get_pkey(const br_x509_class *const *ctx, unsigned *usages)
+{
+    const br_x509_insecure_context *cc =
+        (const br_x509_insecure_context *)(void *)ctx;
+    return br_x509_minimal_vtable.get_pkey(&cc->min.vtable, usages);
+}
+
+static const br_x509_class br_x509_insecure_vtable = {
+    sizeof(br_x509_insecure_context),
+    insec_start_chain,
+    insec_start_cert,
+    insec_append,
+    insec_end_cert,
+    insec_end_chain,
+    insec_get_pkey
+};
+
 /**
  * \brief Initialise a "minimal" X.509 engine.
  *
@@ -20460,6 +20531,16 @@ $$    $$/ $$       |$$$/    $$$ |$$    $$ |/     $$/ $$ | $$ | $$ |
 #define BEARSSL_MAX_REDIRECTIONS        10
 #define BEARSSL_BODY_CHUNK_SIZE       1024
 #define BEARSSL_BODY_REALLOC_FACTOR      1.5
+/* Ceiling on a SINGLE connect attempt's select wait. connection_timeout
+ * (40 s on the sdl2 port, sized for long-poll READS) also governed the
+ * connect select, so a dead CDN edge IP stalled the whole request up to
+ * 40 s before connect_host fell through to the next resolved address
+ * (taobao r13: o.alicdn connect=4545 ms vs 29 ms on a healthy run). A live
+ * edge completes the TCP handshake in ~1 RTT (<100 ms here); 2 s is a wide
+ * margin for slow links yet falls back to a healthy edge quickly. Only the
+ * connect select is capped - SO_RCVTIMEO/SO_SNDTIMEO keep the full
+ * connection_timeout so long-poll bodies are not cut short. */
+#define BEARSSL_CONNECT_ATTEMPT_MAX_MS   2000
 #define BEARSSL_DNS_CACHE_HOST_SIZE 256
 #define BEARSSL_DNS_CACHE_IP_SIZE 32
 #define BEARSSL_DNS_CACHE_SIZE 100
@@ -20682,6 +20763,9 @@ typedef struct BearHttpsRequest{
     br_x509_trust_anchor *trust_anchors;
     size_t trusted_anchors_size;
     long connection_timeout;
+    /* Opt-in per-request: accept self-signed / unknown-CA chains (the
+     * embedder shows a certificate warning first, see set_insecure). */
+    bool insecure;
 
 
     short body_type;
@@ -20742,6 +20826,9 @@ typedef struct BearHttpsResponse{
     br_ssl_client_context ssl_client;
     unsigned char bear_buffer[BR_SSL_BUFSIZE_BIDI];
     br_x509_minimal_context certification_context;
+    /* Used instead of certification_context when insecure is set. */
+    br_x509_insecure_context insecure_context;
+    bool insecure;
     long max_body_size;
     unsigned char *raw_content;
     int error_code;
@@ -94458,6 +94545,8 @@ static int private_BearHttps_connect_host(BearHttpsRequest *self, BearHttpsRespo
     if(have_cached){
         int sockfd = private_BearHttpsRequest_connect_ipv4_no_error_raise(cached_ip,port,self->connection_timeout);
         if(sockfd >= 0){
+            if(getenv("EWEB_CONNDBG"))
+                fprintf(stderr, "[conndbg] %s:%d -> %s (cached)\n", host, port, cached_ip);
             return sockfd;
         }
         /* cached edge unreachable: fall through to a fresh resolution */
@@ -94486,8 +94575,16 @@ static int private_BearHttps_connect_host(BearHttpsRequest *self, BearHttpsRespo
     PRIVATE_DNS_UNLOCK();
 
     if(ip_count > 0) {
+        if(getenv("EWEB_CONNDBG")) {
+            fprintf(stderr, "[conndbg] %s:%d resolved %d addrs:", host, port, ip_count);
+            for(int i = 0; i < ip_count; i++) fprintf(stderr, " %s", ip_snapshot[i]);
+            fprintf(stderr, "\n");
+        }
         for(int i = 0; i < ip_count; i++) {
             int sockfd = private_BearHttpsRequest_connect_ipv4_no_error_raise(ip_snapshot[i], port, self->connection_timeout);
+            if(getenv("EWEB_CONNDBG"))
+                fprintf(stderr, "[conndbg] %s:%d try %s -> %s\n", host, port, ip_snapshot[i],
+                        sockfd >= 0 ? "OK" : private_BearHttps_last_connect_reason);
             if(sockfd >= 0) {
                 PRIVATE_DNS_LOCK();
                 private_BearHttps_cache_dns(host, ip_snapshot[i]);
@@ -94647,10 +94744,13 @@ static int private_BearHttpsRequest_connect_ipv4(BearHttpsResponse *self, const 
     FD_ZERO(&write_fds);
     FD_SET(sockfd, &write_fds);
     
+    long connect_wait = connection_timeout;
+    if (connect_wait > BEARSSL_CONNECT_ATTEMPT_MAX_MS)
+        connect_wait = BEARSSL_CONNECT_ATTEMPT_MAX_MS;
     struct timeval timeout;
-    timeout.tv_sec = connection_timeout / 1000;  
-    timeout.tv_usec = (connection_timeout % 1000) * BEARSSL_MILISECONDS_MULTIPLIER; 
-    
+    timeout.tv_sec = connect_wait / 1000;
+    timeout.tv_usec = (connect_wait % 1000) * BEARSSL_MILISECONDS_MULTIPLIER;
+
     ret = ewok_https_select_compat(sockfd + 1, NULL, &write_fds, NULL, &timeout);
     if (ret <= 0) {
         BearHttpsResponse_set_error(self,"ERROR: connection timeout or failed",BEARSSL_HTTPS_FAILT_TO_CONNECT);
@@ -94740,15 +94840,18 @@ static int private_BearHttpsRequest_connect_ipv4_no_error_raise( const char *ipv
     FD_ZERO(&write_fds);
     FD_SET(sockfd, &write_fds);
     
+    long connect_wait = connection_timeout;
+    if (connect_wait > BEARSSL_CONNECT_ATTEMPT_MAX_MS)
+        connect_wait = BEARSSL_CONNECT_ATTEMPT_MAX_MS;
     struct timeval timeout;
-    timeout.tv_sec = connection_timeout / 1000;
-    timeout.tv_usec = (connection_timeout % 1000) * BEARSSL_MILISECONDS_MULTIPLIER; 
-    
+    timeout.tv_sec = connect_wait / 1000;
+    timeout.tv_usec = (connect_wait % 1000) * BEARSSL_MILISECONDS_MULTIPLIER;
+
     ret = ewok_https_select_compat(sockfd + 1, NULL, &write_fds, NULL, &timeout);
     if (ret <= 0) {
         if (ret == 0)
             snprintf(private_BearHttps_last_connect_reason, sizeof(private_BearHttps_last_connect_reason),
-                     "connection timed out after %ldms (port %d unreachable?)", connection_timeout, port);
+                     "connection timed out after %ldms (port %d unreachable?)", connect_wait, port);
         else
             snprintf(private_BearHttps_last_connect_reason, sizeof(private_BearHttps_last_connect_reason),
                      "select() failed errno=%d", errno);
@@ -95078,6 +95181,12 @@ static int private_BearHttpsResponse_h2_exchange(BearHttpsResponse *self,
     return rc;
 }
 
+/* Keep-alive pool (defined after the session cache, below): forward decls so
+ * BearHttpsRequest_fetch can acquire a parked connection before connecting. */
+static int private_BearHttps_ka_enabled(void);
+static BearHttpsResponse *private_BearHttps_ka_acquire(const char *host, int port, int is_https);
+static void private_BearHttpsResponse_free_noreuse(BearHttpsResponse *self);
+
 BearHttpsResponse * BearHttpsRequest_fetch(BearHttpsRequest *self){
 
     BearHttpsResponse *response = NULL;
@@ -95111,7 +95220,29 @@ BearHttpsResponse * BearHttpsRequest_fetch(BearHttpsRequest *self){
             return response;
         }
         response->tls_port = requisition_props->port;
-
+        /* Pool key host (start_bearssl_props also sets it on the https path). */
+        strncpy(response->tls_hostname, requisition_props->hostname, sizeof(response->tls_hostname)-1);
+        response->tls_hostname[sizeof(response->tls_hostname)-1] = '\0';
+        int ka_hit = 0;
+        {
+            BearHttpsResponse *pooled = private_BearHttps_ka_acquire(
+                requisition_props->hostname, requisition_props->port,
+                requisition_props->is_https ? 1 : 0);
+            if(pooled != NULL){
+                private_BearHttpsResponse_free_noreuse(response);
+                response = pooled;
+                ka_hit = 1;
+                /* Reused transport: no connect/handshake phases ran. Seed the
+                 * phase timers so req+headers below measures from the acquire;
+                 * an uninitialised tp_t3 produced garbage deltas on HITs. */
+                if(tlsphase_dbg){
+                    clock_gettime(CLOCK_MONOTONIC, &tp_t1);
+                    tp_t2 = tp_t1;
+                    tp_t3 = tp_t1;
+                }
+            }
+        }
+        if(!ka_hit){
         if(requisition_props->is_ipv4){
                 response->connection_file_descriptor = private_BearHttpsRequest_connect_ipv4(
                     response,
@@ -95152,6 +95283,7 @@ BearHttpsResponse * BearHttpsRequest_fetch(BearHttpsRequest *self){
          if(requisition_props->is_https){
 
            const char *chosen_host = self->custom_bear_dns ? self->custom_bear_dns : requisition_props->hostname;
+           response->insecure = self->insecure;
            private_BearHttpsResponse_start_bearssl_props(response,chosen_host,self->trust_anchors,self->trusted_anchors_size);
            if(tlsphase_dbg){
                /* init_full/reset are pure CPU; force the handshake to complete
@@ -95197,6 +95329,7 @@ BearHttpsResponse * BearHttpsRequest_fetch(BearHttpsRequest *self){
                }
            }
          }
+        } /* !ka_hit */
 
          if(response->h2_negotiated){
              /* HTTP/2 path: bearhttp2.c fills raw_content/headers/status/body. */
@@ -95209,8 +95342,10 @@ BearHttpsResponse * BearHttpsRequest_fetch(BearHttpsRequest *self){
                  return response;
              }
              /* Response good: cache the negotiated TLS session so the next
-              * request to this host resumes instead of a full handshake. */
-             {
+              * request to this host resumes instead of a full handshake.
+              * Never cache an insecure (unverified) session: a later verified
+              * request must not resume it and skip verification. */
+             if(!response->insecure){
                  br_ssl_session_parameters sp;
                  br_ssl_engine_get_session_parameters(&response->ssl_client.eng, &sp);
                  private_BearHttps_session_cache_store(response->tls_hostname, response->tls_port, &sp);
@@ -95257,18 +95392,19 @@ BearHttpsResponse * BearHttpsRequest_fetch(BearHttpsRequest *self){
          private_BearHttpsResponse_write(response, (unsigned char*)host_header, private_BearsslHttps_strlen(host_header));
          private_BearHttpsResponse_write(response, (unsigned char*)"\r\n", 2);
 
-         /*
-          * Always request that the peer close after the response. The body
-          * reader terminates either on Content-Length, on the chunked
-          * terminator, or -- when a response carries neither -- by reading
-          * until recv() returns EOF. That default mode cannot terminate on an
+         /* Connection header follows the pool mode. With the pool disabled
+          * (EWEB_KEEPALIVE=0) ask the peer to close after the response: the
+          * body reader's default read-until-EOF mode cannot terminate on an
           * HTTP/1.1 keep-alive response with no Content-Length and no
-          * Transfer-Encoding (some redirects/204/304), so it would block until
-          * the socket timeout. "Connection: close" makes the peer close after
-          * the body, which the default mode handles correctly; it is valid for
-          * HTTP/1.0 as well, so send it unconditionally.
-          */
-         private_BearHttpsResponse_write(response, (unsigned char*)"Connection: close\r\n", 19);
+          * Transfer-Encoding (some redirects/204/304) and would block until
+          * the socket timeout. With the pool enabled send keep-alive so the
+          * transport can be parked and reused; only responses that finished
+          * with a definite frame are parked (private_BearHttps_ka_release). */
+         if(private_BearHttps_ka_enabled()){
+             private_BearHttpsResponse_write(response, (unsigned char*)"Connection: keep-alive\r\n", 24);
+         } else {
+             private_BearHttpsResponse_write(response, (unsigned char*)"Connection: close\r\n", 19);
+         }
 
          for (int i = 0; i < self->headers->size; i++) {
              private_BearHttpsKeyVal *keyval = self->headers->keyvals[i];
@@ -95379,7 +95515,7 @@ BearHttpsResponse * BearHttpsRequest_fetch(BearHttpsRequest *self){
          /* Headers parsed => the handshake succeeded; cache the negotiated TLS
           * session so the next request to this host resumes (abbreviated
           * handshake) instead of paying full certificate verification again. */
-         if(requisition_props->is_https){
+         if(requisition_props->is_https && !response->insecure){
              br_ssl_session_parameters sp;
              br_ssl_engine_get_session_parameters(&response->ssl_client.eng, &sp);
              private_BearHttps_session_cache_store(response->tls_hostname, response->tls_port, &sp);
@@ -95466,6 +95602,10 @@ void BearHttpsRequest_set_chunk_header_read_props(BearHttpsRequest *self ,int ch
 void BearHttpsRequest_set_trusted_anchors(BearHttpsRequest *self ,br_x509_trust_anchor *trust_anchors, size_t trusted_anchors_size){
     self->trust_anchors = trust_anchors;
     self->trusted_anchors_size = trusted_anchors_size;
+}
+
+void BearHttpsRequest_set_insecure(BearHttpsRequest *self, int on){
+    self->insecure = on ? true : false;
 }
 
 
@@ -95605,6 +95745,14 @@ void private_BearHttpsRequisitionProps_free(private_BearHttpsRequisitionProps *s
 const unsigned char *BearHttpsResponse_read_body(BearHttpsResponse *self) {
     if (BearHttpsResponse_error(self)) {
         return NULL;
+    }
+
+    /* 204/304 carry no body by definition; short-circuit so a keep-alive
+     * connection does not block waiting for an EOF the peer will not send. */
+    if (self->status_code == 204 || self->status_code == 304) {
+        self->body_completed_read = true;
+        self->body_size = 0;
+        return self->body;
     }
 
     if (self->body_completed_read) {
@@ -96204,20 +96352,191 @@ static void private_BearHttps_session_cache_store(const char *host, int port, co
     PRIVATE_SESSION_CACHE_UNLOCK();
 }
 
+/* ------------------------------------------------------------------
+ * Keep-alive connection pool (default ON; EWEB_KEEPALIVE=0 opts out).
+ *
+ * With the pool off the path sends "Connection: close" and tears the socket
+ * down after every response, so a page pulling ~286 resources from ~15 hosts
+ * pays a fresh DNS+TCP+TLS setup per request even with the session-resumption
+ * cache above (still 1 TCP RTT + 1 abbreviated TLS RTT each). The pool keeps
+ * the WHOLE BearHttpsResponse transport alive in place -- fd + BearSSL engine + I/O buffer
+ * are embedded fields, so there is no pointer rebind (br_ssl_engine_set_buffer
+ * would force a client_reset and a brand-new handshake). On release we strip the
+ * response payload and park the object; on the next request to the same
+ * host:port:scheme we hand it back and skip connect + TLS init entirely.
+ *
+ * Safety rails:
+ *  - only responses that finished with a definite frame (Content-Length or
+ *    chunked), no error, HTTP/1.1, and no peer "Connection: close" are parked;
+ *    read-until-EOF responses already consumed a peer close and are never reused.
+ *  - 204/304 are short-circuited to an empty body so a keep-alive request does
+ *    not hang waiting for an EOF that never comes.
+ *  - idle entries older than KA_IDLE_MS are destroyed, and a parked entry is
+ *    removed from the pool the moment it is acquired, so a stale connection can
+ *    fail at most one request (the port's idempotent-GET retry recovers it).
+ * ------------------------------------------------------------------ */
+#define KA_POOL_MAX 32
+#define KA_IDLE_MS  30000
+typedef struct {
+    BearHttpsResponse *resp;
+    char host[256];
+    int port;
+    int is_https;
+    uint64_t last_used_ms;
+} private_BearHttpsKaEntry;
+static private_BearHttpsKaEntry private_BearHttps_ka_pool[KA_POOL_MAX];
+static int private_BearHttps_ka_n = 0;
+#if defined(__MACH__) || defined(__linux__) || defined(__unix__)
+static pthread_mutex_t private_BearHttps_ka_lock = PTHREAD_MUTEX_INITIALIZER;
+#define KA_LOCK()   pthread_mutex_lock(&private_BearHttps_ka_lock)
+#define KA_UNLOCK() pthread_mutex_unlock(&private_BearHttps_ka_lock)
+#else
+#define KA_LOCK()   ((void)0)
+#define KA_UNLOCK() ((void)0)
+#endif
+
+static int private_BearHttps_ka_enabled(void){
+    static int cached = -1;
+    if(cached < 0){
+        /* Default ON: live A/B showed the per-request connect+TLS stall lets
+         * the GL-freeze watchdog cut amap's init waits (2/3 blank runs with
+         * the pool off, 0/4 with it on), on top of the CPU/wall savings. */
+        const char *e = getenv("EWEB_KEEPALIVE");
+        cached = (e && e[0] == '0') ? 0 : 1;
+    }
+    return cached;
+}
+static int private_BearHttps_ka_dbg(void){
+    static int cached = -1;
+    if(cached < 0){
+        const char *e = getenv("EWEB_KA_DBG");
+        cached = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return cached;
+}
+static uint64_t private_BearHttps_ka_now_ms(void){
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+/* Real teardown, bypassing the pool (used for expired/evicted entries and by
+ * the public free when the response is not reusable). */
+static void private_BearHttpsResponse_free_noreuse(BearHttpsResponse *self);
+
+static BearHttpsResponse *private_BearHttps_ka_acquire(const char *host, int port, int is_https){
+    if(!private_BearHttps_ka_enabled() || host == NULL) return NULL;
+    BearHttpsResponse *hit = NULL;
+    int expired = 0;
+    KA_LOCK();
+    uint64_t now = private_BearHttps_ka_now_ms();
+    for(int i = 0; i < private_BearHttps_ka_n; i++){
+        private_BearHttpsKaEntry *e = &private_BearHttps_ka_pool[i];
+        if(e->port == port && e->is_https == is_https &&
+           strncmp(e->host, host, sizeof(e->host)) == 0){
+            hit = e->resp;
+            expired = (now - e->last_used_ms) >= KA_IDLE_MS;
+            private_BearHttps_ka_pool[i] = private_BearHttps_ka_pool[--private_BearHttps_ka_n];
+            break;
+        }
+    }
+    KA_UNLOCK();
+    if(hit != NULL && expired){
+        if(private_BearHttps_ka_dbg()) fprintf(stderr, "[ka] EXPIRED %s:%d\n", host, port);
+        private_BearHttpsResponse_free_noreuse(hit);
+        return NULL;
+    }
+    if(private_BearHttps_ka_dbg())
+        fprintf(stderr, "[ka] %s %s:%d https=%d\n", hit ? "HIT" : "MISS", host, port, is_https);
+    return hit;
+}
+
+/* Strip the payload, keep the transport. Returns 1 when the object was parked
+ * (caller must NOT free it), 0 when it must be torn down normally. */
+static int private_BearHttps_ka_release(BearHttpsResponse *self){
+    if(!private_BearHttps_ka_enabled() || self == NULL) return 0;
+    if(self->error_code != 0 || !self->body_completed_read || self->h2_negotiated) return 0;
+    if(self->connection_file_descriptor <= 0) return 0;
+    if(self->body_read_mode != PRIVATE_BEARSSL_BY_CONTENT_LENGTH &&
+       self->body_read_mode != PRIVATE_BEARSSL_BY_CHUNKED) return 0;
+    const char *conn = BearHttpsResponse_get_header_value_by_sanitized_key(self, "connection");
+    if(conn != NULL && private_BearsslHttp_strcmp(conn, "close") == 0) return 0;
+    if(self->tls_hostname[0] == '\0') return 0;
+
+    /* Free the response payload, reset the per-request state, keep fd + TLS. */
+    private_BearHttpsHeaders_free(self->headers);
+    self->headers = private_newBearHttpsHeaders();
+    if(self->raw_content){ free(self->raw_content); self->raw_content = NULL; }
+    if(self->body){ free(self->body); self->body = NULL; }
+    #ifndef BEARSSL_HTTPS_MOCK_CJSON
+    if(self->json_body){ cJSON_Delete(self->json_body); self->json_body = NULL; }
+    #endif
+    if(self->error_msg){ free(self->error_msg); self->error_msg = NULL; }
+    self->status_code = 0;
+    self->error_code = 0;
+    self->body_completed_read = false;
+    self->body_size = 0;
+    self->body_readded_size = 0;
+    self->extra_body_remaning_to_send = 0;
+    self->respnse_content_lenght = 0;
+    self->body_start_index = 0;
+    self->http1_state = 0;
+    self->http1_reaming_to_read = 0;
+    self->body_read_mode = PRIVATE_BEARSSL_BY_READ_ERROR;
+
+    KA_LOCK();
+    /* Evict oldest entries until there is room. This MUST be a loop, not a
+     * single if: the victim is freed OUTSIDE the lock (below), and during that
+     * window another worker can park a connection and refill the pool to MAX.
+     * A one-shot if then wrote pool[MAX] out of bounds (n reached MAX+1),
+     * corrupting adjacent globals - observed live as _platform_malloc turned
+     * NULL and mstr_new jumped to address 0 (SIGSEGV pc=0x0) once ~32 workers
+     * hammered the tile host. Re-check capacity after every re-lock. */
+    while(private_BearHttps_ka_n >= KA_POOL_MAX){
+        int oldest = 0;
+        for(int i = 1; i < private_BearHttps_ka_n; i++)
+            if(private_BearHttps_ka_pool[i].last_used_ms < private_BearHttps_ka_pool[oldest].last_used_ms)
+                oldest = i;
+        BearHttpsResponse *victim = private_BearHttps_ka_pool[oldest].resp;
+        private_BearHttps_ka_pool[oldest] = private_BearHttps_ka_pool[--private_BearHttps_ka_n];
+        KA_UNLOCK();
+        private_BearHttpsResponse_free_noreuse(victim);
+        KA_LOCK();
+    }
+    private_BearHttpsKaEntry *e = &private_BearHttps_ka_pool[private_BearHttps_ka_n++];
+    e->resp = self;
+    strncpy(e->host, self->tls_hostname, sizeof(e->host) - 1);
+    e->host[sizeof(e->host) - 1] = '\0';
+    e->port = self->tls_port;
+    e->is_https = self->is_https ? 1 : 0;
+    e->last_used_ms = private_BearHttps_ka_now_ms();
+    KA_UNLOCK();
+    if(private_BearHttps_ka_dbg())
+        fprintf(stderr, "[ka] PARK %s:%d mode=%d n=%d\n", self->tls_hostname, self->tls_port, (int)self->body_read_mode, private_BearHttps_ka_n);
+    return 1;
+}
+
 void private_BearHttpsResponse_start_bearssl_props(BearHttpsResponse *self, const char *hostname,br_x509_trust_anchor *trust_anchors, size_t trusted_anchors_size) {
     unsigned char entropy_seed[48];
     uint32_t cert_days = 0;
     uint32_t cert_seconds = 0;
     self->is_https = true;
+    br_x509_minimal_context *xc = &self->certification_context;
+    if(self->insecure) xc = &self->insecure_context.min;
     if(trust_anchors && trusted_anchors_size > 0){
-       br_ssl_client_init_full(&self->ssl_client, &self->certification_context, trust_anchors, trusted_anchors_size);
+       br_ssl_client_init_full(&self->ssl_client, xc, trust_anchors, trusted_anchors_size);
     }
     else{
-       br_ssl_client_init_full(&self->ssl_client, &self->certification_context, TAs, TAs_NUM);
+       br_ssl_client_init_full(&self->ssl_client, xc, TAs, TAs_NUM);
 
     }
+    if(self->insecure){
+        /* Swap in the accept-NOT_TRUSTED wrapper after init_full linked the
+         * plain minimal engine; start_chain re-arms the wrapper vtable. */
+        self->insecure_context.vtable = &br_x509_insecure_vtable;
+        br_ssl_engine_set_x509(&self->ssl_client.eng, &self->insecure_context.vtable);
+    }
     if (ewok_https_validation_time(&cert_days, &cert_seconds) == 0) {
-        br_x509_minimal_set_time(&self->certification_context, cert_days, cert_seconds);
+        br_x509_minimal_set_time(xc, cert_days, cert_seconds);
     }
     br_ssl_engine_set_all_flags(& self->ssl_client.eng, BR_OPT_TOLERATE_NO_CLIENT_AUTH);
     br_ssl_engine_set_buffer(&self->ssl_client.eng, self->bear_buffer, sizeof(self->bear_buffer), 1);
@@ -96237,7 +96556,7 @@ void private_BearHttpsResponse_start_bearssl_props(BearHttpsResponse *self, cons
     int resume = 0;
     strncpy(self->tls_hostname, hostname != NULL ? hostname : "", sizeof(self->tls_hostname) - 1);
     self->tls_hostname[sizeof(self->tls_hostname) - 1] = '\0';
-    if(hostname != NULL){
+    if(hostname != NULL && !self->insecure){
         PRIVATE_SESSION_CACHE_LOCK();
         private_BearHttpsSessionCacheEntry *ce =
             private_BearHttps_session_cache_find(hostname, self->tls_port);
@@ -96258,8 +96577,14 @@ void private_BearHttpsResponse_start_bearssl_props(BearHttpsResponse *self, cons
 }
 
 
-void BearHttpsResponse_free(BearHttpsResponse *self){
-    Universal_close(self->connection_file_descriptor);
+static void private_BearHttpsResponse_free_noreuse(BearHttpsResponse *self){
+    if(self == NULL) return;
+    /* fd 0 is the unconnected sentinel from private_newBearHttpsResponse ({0});
+     * closing it would shut stdin and let the OS hand fd 0 to a later socket,
+     * which a subsequent unconnected-response free would then close again -
+     * corrupting a parked pool connection (observed as recv EBADF errno=9). */
+    if(self->connection_file_descriptor > 0)
+        Universal_close(self->connection_file_descriptor);
     if(self->is_https){
         br_ssl_client_zero(&self->ssl_client);
     }
@@ -96280,7 +96605,13 @@ void BearHttpsResponse_free(BearHttpsResponse *self){
     }
 
     free(self);
+}
 
+void BearHttpsResponse_free(BearHttpsResponse *self){
+    /* Reusable transport: park it in the keep-alive pool instead of tearing it
+     * down. ka_release strips the payload and owns the object on success. */
+    if(private_BearHttps_ka_release(self)) return;
+    private_BearHttpsResponse_free_noreuse(self);
 }
 
 void BearHttpsResponse_set_max_body_size(BearHttpsResponse*self,long size){
@@ -97247,6 +97578,14 @@ static int private_BearHttps_connect_host(BearHttpsRequest *self, BearHttpsRespo
         
         ret = ewok_https_select_compat(found_socket + 1, NULL, &write_fds, NULL, &timeout);
         if (ret <= 0) {
+            if(getenv("EWEB_CONNDBG")) {
+                char ipstr[64] = "?";
+                if(current_addr->ai_family == AF_INET)
+                    inet_ntop(AF_INET, &((struct sockaddr_in*)current_addr->ai_addr)->sin_addr, ipstr, sizeof(ipstr));
+                else if(current_addr->ai_family == AF_INET6)
+                    inet_ntop(AF_INET6, &((struct sockaddr_in6*)current_addr->ai_addr)->sin6_addr, ipstr, sizeof(ipstr));
+                fprintf(stderr, "[conndbg] %s:%d CONNECT-TIMEOUT %s (fam=%d)\n", host, port, ipstr, (int)current_addr->ai_family);
+            }
             Universal_close(found_socket);
             continue;
         }
@@ -97261,6 +97600,14 @@ static int private_BearHttps_connect_host(BearHttpsRequest *self, BearHttpsRespo
 
         // Set socket back to blocking mode
         fcntl(found_socket, F_SETFL, flags);
+        if(getenv("EWEB_CONNDBG")) {
+            char ipstr[64] = "?";
+            if(current_addr->ai_family == AF_INET)
+                inet_ntop(AF_INET, &((struct sockaddr_in*)current_addr->ai_addr)->sin_addr, ipstr, sizeof(ipstr));
+            else if(current_addr->ai_family == AF_INET6)
+                inet_ntop(AF_INET6, &((struct sockaddr_in6*)current_addr->ai_addr)->sin6_addr, ipstr, sizeof(ipstr));
+            fprintf(stderr, "[conndbg] %s:%d -> %s (fam=%d)\n", host, port, ipstr, (int)current_addr->ai_family);
+        }
         break;
     }
 

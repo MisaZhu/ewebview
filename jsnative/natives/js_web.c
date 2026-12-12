@@ -30,6 +30,7 @@ extern "C" {
 #include <math.h>
 #include <time.h>
 #include <pthread.h>
+#include <zlib.h>   /* __ewebInflate: native RFC1950/1951 for pako.Nni tile packets */
 #ifdef __has_include
 #  if __has_include(<unistd.h>)
 #    include <unistd.h>
@@ -669,6 +670,30 @@ static var_t* native_queueMicrotask(vm_t* vm, var_t* env, void* data) {
     return NULL;
 }
 
+/* __ewebCompute(ms): spin-cut exemption lease for engine-scheduled JS compute.
+ * The amap SDF task-queue drain is a microtask chain that legitimately freezes
+ * the GL work sequence for seconds (glyph EDT ~28 ms each); the watchdog cut
+ * it 8x3 s and the throw tore React's commitPassiveEffects (amap207). The
+ * drain renews the lease every slice; if the chain dies the lease expires on
+ * its own, so a wedged page is never permanently exempt. */
+static uint64_t g_compute_exempt_until = 0;
+static uint64_t compute_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+static var_t* native_ewebCompute(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    double ms = js_arg_num(env, 0);
+    if(ms < 0) ms = 0;
+    if(ms > 5000) ms = 5000;
+    g_compute_exempt_until = compute_now_ms() + (uint64_t)ms;
+    return NULL;
+}
+bool js_web_compute_exempt(void) {
+    return g_compute_exempt_until != 0 && compute_now_ms() < g_compute_exempt_until;
+}
+
 /* ------------------------------------------------------------------ */
 /* setImmediate / clearImmediate                                       */
 /*                                                                     */
@@ -1055,6 +1080,1381 @@ static void console_emit(const char* prefix, var_t* env) {
 }
 
 static var_t* native_console_log(vm_t* vm, var_t* env, void* data) { (void)vm; (void)data; console_emit("", env); return NULL; }
+
+/* ------------------------------------------------------------------ */
+/* Native glyph SDF kernel                                             */
+/*                                                                     */
+/* TinySDF.Ce measured 22.9 ms per 32x32 glyph in this engine: canvas  */
+/* fillText+getImageData 0.08 ms, the 1024-px seeding loop 2.6 ms, the */
+/* two edt() passes plus the pack loop 20.2 ms. Over a boot that is    */
+/* 13.65 s of the 24.5 s the SDF task queue spends, and it is pure     */
+/* double arithmetic over a w*h grid, so it ports 1:1. The modpatch in */
+/* EWebJs.cc swaps both JS loops for one call here and leaves the      */
+/* canvas read and the `info` construction in JS.                       */
+/*                                                                     */
+/* Bit-exactness against the JS path was proven in-page before this    */
+/* kernel was made unconditional: the first 40 glyphs of a real boot   */
+/* were computed both ways and diffed (bitmap bytes + bbox) with 0     */
+/* mismatch and 0 native NULL, reproduced across two independent runs. */
+/* The arithmetic below must therefore stay in the bundle's exact      */
+/* operation order.                                                    */
+/* fp contraction is disabled: an FMA fused into `t[a]+a*a-(t[r]+r*r)`  */
+/* would move the last bit of every parabola intersection and shift    */
+/* the whole distance transform.                                       */
+/* ------------------------------------------------------------------ */
+#pragma STDC FP_CONTRACT OFF
+
+#define SDF_INF   1e20          /* the bundle's INF */
+#define SDF_MAXDIM 4096
+
+/* Raw bytes of a TypedArray view, borrowed for the call (same shape as
+ * web_bytes, minus the copy: this kernel writes through the pointers). */
+static uint8_t* sdf_ta_raw(var_t* v, uint32_t* len) {
+    *len = 0;
+    if(v == NULL || !var_is_typedarray(v)) return NULL;
+    var_t* buf = var_find_own_member_var(v, "buffer");
+    if(buf == NULL || buf->value == NULL) return NULL;
+    int64_t off = var_get_int64(var_find_own_member_var(v, "byteOffset"));
+    int64_t bl  = var_get_int64(var_find_own_member_var(v, "byteLength"));
+    if(off < 0 || bl < 0 || (uint64_t)off + (uint64_t)bl > (uint64_t)buf->size) return NULL;
+    *len = (uint32_t)bl;
+    return (uint8_t*)buf->value + off;
+}
+
+/* 1D squared distance transform, Felzenszwalb & Huttenlocher - the same
+ * shape as the bundle's edt1d(t,e,r,n,i): grid t, output e, parabola
+ * vertices r, intersection boundaries n, length i. */
+static void sdf_edt1d(const double* t, double* e, int* r, double* n, int i) {
+    n[0] = -SDF_INF;
+    n[1] = SDF_INF;
+    r[0] = 0;
+    int o = 0;
+    for(int a = 1; a < i; a++) {
+        double s;
+        for(;;) {
+            double ta = t[a] + (double)(a * a);
+            double tr = t[r[o]] + (double)(r[o] * r[o]);
+            s = (ta - tr) / (2.0 * (double)a - 2.0 * (double)r[o]);
+            /* n[0] is -INF, so the bundle's unguarded `o--` stops at 0; keep
+             * the explicit guard rather than rely on that for the first slot. */
+            if(s <= n[o] && o > 0) { o--; continue; }
+            break;
+        }
+        r[++o] = a;
+        n[o] = s;
+        n[o + 1] = SDF_INF;
+    }
+    o = 0;
+    for(int a = 0; a < i; a++) {
+        while(n[o + 1] < (double)a) o++;
+        e[a] = (double)((a - r[o]) * (a - r[o])) + t[r[o]];
+    }
+}
+
+/* 2D transform of a w*h grid in place: columns first (length h), then rows
+ * (length w) with the final sqrt - exactly the bundle's edt(t,e,r). */
+static bool sdf_edt(double* t, int w, int h) {
+    int m = (w > h) ? w : h;
+    double* f = (double*)mario_malloc(sizeof(double) * (size_t)(m + 2));
+    double* d = (double*)mario_malloc(sizeof(double) * (size_t)(m + 2));
+    double* z = (double*)mario_malloc(sizeof(double) * (size_t)(m + 3));
+    int*    v = (int*)mario_malloc(sizeof(int) * (size_t)(m + 3));
+    if(f == NULL || d == NULL || z == NULL || v == NULL) {
+        if(f != NULL) mario_free(f);
+        if(d != NULL) mario_free(d);
+        if(z != NULL) mario_free(z);
+        if(v != NULL) mario_free(v);
+        return false;
+    }
+    for(int n = 0; n < w; n++) {
+        for(int i = 0; i < h; i++) f[i] = t[i * w + n];
+        sdf_edt1d(f, d, v, z, h);
+        for(int i = 0; i < h; i++) t[i * w + n] = d[i];
+    }
+    for(int i = 0; i < h; i++) {
+        for(int n = 0; n < w; n++) f[n] = t[i * w + n];
+        sdf_edt1d(f, d, v, z, w);
+        for(int n = 0; n < w; n++) t[i * w + n] = sqrt(d[n]);
+    }
+    mario_free(f); mario_free(d); mario_free(z); mario_free(v);
+    return true;
+}
+
+/* Math.round: floor(x + 0.5), not C round() (which rounds half away from
+ * zero and so differs on the negative half-integers this pack can produce
+ * before the clamp). */
+static double sdf_jsround(double x) { return floor(x + 0.5); }
+
+/* __ewebSDF(w, h, rgba, TU, AU, radius, mu, out) -> [minRow, minCol, maxRow,
+ * maxCol]. rgba is the ImageData bytes (alpha at 4*i+3), TU/AU are the
+ * w*h Float64Array scratch grids the bundle keeps on the instance, out is the
+ * w*h Uint8ClampedArray bitmap. Returns NULL (undefined) on a shape the
+ * kernel refuses, so the JS path can fall back. */
+static var_t* native_ewebSDF(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    int w = (int)js_arg_num(env, 0);
+    int h = (int)js_arg_num(env, 1);
+    var_t* rgba = js_arg(env, 2);
+    var_t* tu   = js_arg(env, 3);
+    var_t* au   = js_arg(env, 4);
+    double radius = js_arg_num(env, 5);
+    double mu     = js_arg_num(env, 6);
+    var_t* out  = js_arg(env, 7);
+    if(w <= 0 || h <= 0 || w > SDF_MAXDIM || h > SDF_MAXDIM || radius == 0.0)
+        return NULL;
+    int n = w * h;
+    uint32_t rl = 0, tl = 0, al = 0, ol = 0;
+    uint8_t* rp = sdf_ta_raw(rgba, &rl);
+    double*  tp = (double*)(void*)sdf_ta_raw(tu, &tl);
+    double*  ap = (double*)(void*)sdf_ta_raw(au, &al);
+    uint8_t* op = sdf_ta_raw(out, &ol);
+    if(rp == NULL || tp == NULL || ap == NULL || op == NULL)
+        return NULL;
+    if(rl < (uint32_t)n * 4u || tl < (uint32_t)n * 8u ||
+       al < (uint32_t)n * 8u || ol < (uint32_t)n)
+        return NULL;
+
+    /* Seed: alpha/255 -> inside/outside squared distances, plus the glyph
+     * bbox the caller turns into `info`. */
+    double minRow = SDF_INF, minCol = SDF_INF, maxRow = 0, maxCol = 0;
+    for(int i = 0; i < n; i++) {
+        int row = i / w;
+        int col = i - row * w;
+        double g = (double)rp[4 * i + 3] / 255.0;
+        if(g > 0) {
+            if((double)row < minRow) minRow = (double)row;
+            if((double)col < minCol) minCol = (double)col;
+            if((double)row > maxRow) maxRow = (double)row;
+            if((double)col > maxCol) maxCol = (double)col;
+        }
+        double in, outd;
+        if(g == 1.0)      { in = 0.0;     outd = SDF_INF; }
+        else if(g == 0.0) { in = SDF_INF; outd = 0.0;     }
+        else {
+            double x = 0.5 - g; if(x < 0.0) x = 0.0;
+            double y = g - 0.5; if(y < 0.0) y = 0.0;
+            in   = x * x;
+            outd = y * y;
+        }
+        tp[i] = in;
+        ap[i] = outd;
+    }
+    if(!sdf_edt(tp, w, h) || !sdf_edt(ap, w, h)) return NULL;
+    for(int i = 0; i < n; i++) {
+        double p = tp[i] - ap[i];
+        double q = 255.0 - 255.0 * (p / radius + mu);
+        q = sdf_jsround(q);
+        if(q > 255.0) q = 255.0;
+        if(q < 0.0) q = 0.0;
+        op[i] = (uint8_t)q;
+    }
+    var_t* box = var_new_array(vm);
+    if(box == NULL) return NULL;
+    var_array_add(box, var_new_float64(vm, minRow));
+    var_array_add(box, var_new_float64(vm, minCol));
+    var_array_add(box, var_new_float64(vm, maxRow));
+    var_array_add(box, var_new_float64(vm, maxCol));
+    return box;
+}
+#pragma STDC FP_CONTRACT ON
+
+/* __ewebInflate(src) -> Uint8Array, or null when the kernel refuses the shape.
+ * UnzipAndDecodeTiles inflates EVERY nebula tile packet through pako.Nni (JS
+ * inflate); MARIO_BLDGPH keys that whole call at ~2.2 s of the ~10 s pre-picture
+ * decode. Native zlib does the same RFC1950/1951 work at C speed. windowBits
+ * 15+32 accepts zlib and gzip wrappers (pako's default wrapper is zlib); a
+ * stream pako would reject fails here too and yields null so JS falls back.
+ * Byte-identity against pako is proven in the real page by the MARIO_INFGATE
+ * diff (__ewebEq) before this becomes the default path. */
+static var_t* native_ewebInflate(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    uint32_t sl = 0;
+    uint8_t* sp = sdf_ta_raw(js_arg(env, 0), &sl);
+    if(sp == NULL || sl == 0 || sl > 16u * 1024u * 1024u) return NULL;
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if(inflateInit2(&zs, 15 + 32) != Z_OK) return NULL;
+    uint32_t cap = sl * 4 + 4096;
+    uint8_t* out = (uint8_t*)mario_malloc(cap);
+    if(out == NULL) { inflateEnd(&zs); return NULL; }
+    zs.next_in = sp; zs.avail_in = sl;
+    zs.next_out = out; zs.avail_out = cap;
+    int ok = 0;
+    for(;;) {
+        int rc = inflate(&zs, Z_NO_FLUSH);
+        if(rc == Z_STREAM_END) { ok = 1; break; }
+        if(rc != Z_OK && rc != Z_BUF_ERROR) break;
+        if(zs.avail_out != 0) break;   /* wants more input but input is exhausted */
+        if(cap >= 64u * 1024u * 1024u) break;
+        uint32_t oc = cap;
+        cap = cap + (cap >> 1) + 4096;   /* geometric: mario_realloc copies fully */
+        uint8_t* no = (uint8_t*)mario_realloc(out, oc, cap);
+        if(no == NULL) { cap = oc; break; }
+        out = no;
+        zs.next_out = out + oc;
+        zs.avail_out = cap - oc;
+    }
+    uint32_t n = (uint32_t)zs.total_out;
+    inflateEnd(&zs);
+    if(!ok) { mario_free(out); return NULL; }
+    var_t* r = native_TypedArray_from_bytes(vm, TA_UINT8, out, (int64_t)n);
+    mario_free(out);
+    return r;
+}
+
+/* __ewebEq(a, b) -> 1 when both TypedArray views hold identical bytes, else 0.
+ * memcmp-speed diff gate for native kernels: a per-element JS compare loop over
+ * megabyte tile payloads would itself cost seconds and perturb the reading. */
+static var_t* native_ewebEq(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    uint32_t al = 0, bl = 0;
+    uint8_t* ap = sdf_ta_raw(js_arg(env, 0), &al);
+    uint8_t* bp = sdf_ta_raw(js_arg(env, 1), &bl);
+    int eq = (ap != NULL && bp != NULL && al == bl && (al == 0 || memcmp(ap, bp, al) == 0));
+    return var_new_int(vm, eq);
+}
+
+/* __ewebEqOff(a, aoff, b, boff, n) -> 1 when n BYTES at aoff/boff match.
+ * The LB gate diffs APPENDED index regions whose absolute values differ by
+ * the bucket's vertex base (native indices are L0-relative, the fresh
+ * reference bucket's are 0-relative); a JS normalize loop over megabyte
+ * index buffers would itself cost seconds and perturb the reading. */
+static var_t* native_ewebEqOff(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    uint32_t al = 0, bl = 0;
+    uint8_t* ap = sdf_ta_raw(js_arg(env, 0), &al);
+    uint8_t* bp = sdf_ta_raw(js_arg(env, 2), &bl);
+    int64_t ao = js_arg_num(env, 1), bo = js_arg_num(env, 3), n = js_arg_num(env, 4);
+    int eq = (ap != NULL && bp != NULL && ao >= 0 && bo >= 0 && n >= 0 &&
+              (uint64_t)ao + (uint64_t)n <= al && (uint64_t)bo + (uint64_t)n <= bl &&
+              (n == 0 || memcmp(ap + ao, bp + bo, (size_t)n) == 0));
+    return var_new_int(vm, eq);
+}
+
+/* __ewebDiffOff(a,ao,b,bo,n) -> -(i+2) of the first differing BYTE, 1 when
+ * equal, 0 on bad args. fbgate6 f2 forensics: where do the Mb bytes flip? */
+static var_t* native_ewebDiffOff(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    uint32_t al = 0, bl = 0;
+    uint8_t* ap = sdf_ta_raw(js_arg(env, 0), &al);
+    uint8_t* bp = sdf_ta_raw(js_arg(env, 2), &bl);
+    int64_t ao = js_arg_num(env, 1), bo = js_arg_num(env, 3), n = js_arg_num(env, 4);
+    if(ap == NULL || bp == NULL || ao < 0 || bo < 0 || n < 0 ||
+       (uint64_t)ao + (uint64_t)n > al || (uint64_t)bo + (uint64_t)n > bl)
+        return var_new_int(vm, 0);
+    for(int64_t i = 0; i < n; i++)
+        if(ap[ao + i] != bp[bo + i]) return var_new_int(vm, (int)(-(i + 2)));
+    return var_new_int(vm, 1);
+}
+
+/* __ewebEqIdx(a, aoff, b, boff, n, delta) -> 1 when n uint32 ELEMENTS satisfy
+ * a[aoff+i] == b[boff+i] + delta; otherwise -(i+2) of the first offending
+ * element (0 is reserved for bad args). Index buffers hold absolute vertex
+ * indices: the native bucket appends at base L0 while the fresh reference
+ * bucket starts at 0, so the same triangles differ by exactly L0 per element. */
+static var_t* native_ewebEqIdx(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    uint32_t al = 0, bl = 0;
+    uint32_t* ap = (uint32_t*)(void*)sdf_ta_raw(js_arg(env, 0), &al);
+    uint32_t* bp = (uint32_t*)(void*)sdf_ta_raw(js_arg(env, 2), &bl);
+    int64_t ao = js_arg_num(env, 1), bo = js_arg_num(env, 3);
+    int64_t n = js_arg_num(env, 4), delta = js_arg_num(env, 5);
+    if(ap == NULL || bp == NULL || ao < 0 || bo < 0 || n < 0 ||
+       (uint64_t)(ao + n) * 4u > al || (uint64_t)(bo + n) * 4u > bl)
+        return var_new_int(vm, 0);
+    for(int64_t i = 0; i < n; i++)
+        if((int64_t)ap[ao + i] != (int64_t)bp[bo + i] + delta)
+            return var_new_int(vm, (int)(-(i + 2)));
+    return var_new_int(vm, 1);
+}
+
+/* ------------------------------------------------------------------ */
+/* __ewebLB: PolylineBucket.hb polyline tessellation (mapbox line      */
+/* bucket). MARIO_LBSPLIT measured hb at 3709 ms of LB's 3987 ms       */
+/* (16499 calls) - 93% of the largest single decode item. The whole    */
+/* hb/IM/SM/CM/DI chain runs here on double scratch (the bundle's      */
+/* ARRAY_TYPE is Float64Array); every helper keeps the bundle's exact  */
+/* operation order so the Float32 vertex bytes match bit-for-bit.      */
+/* fp contraction stays OFF: an FMA in normalize/angle/rotate would    */
+/* move the last bit and flip a join branch.                           */
+/* ------------------------------------------------------------------ */
+#pragma STDC FP_CONTRACT OFF
+
+#define LB_COS_HALF_SHARP (cos(M_PI / 180.0 * 75.0))
+#define LB_MIN_ROUND      (M_PI / 9.0)
+
+/* vec2 helpers, literal transcriptions of the bundle's gl-matrix subset
+ * (copy$1/add/sub$1/scale$2/negate/normalize/dot/dist$1/angle/rotate and
+ * the two perp transformMat2 products - the 0*x terms are kept because
+ * they fix the sign of zero in the result). */
+static void lb_copy(double* t, const double* e) { t[0] = e[0]; t[1] = e[1]; }
+static void lb_add(double* t, const double* e, const double* r) { t[0] = e[0] + r[0]; t[1] = e[1] + r[1]; }
+static void lb_sub(double* t, const double* e, const double* r) { t[0] = e[0] - r[0]; t[1] = e[1] - r[1]; }
+static void lb_scale(double* t, const double* e, double r) { t[0] = e[0] * r; t[1] = e[1] * r; }
+static void lb_neg(double* t, const double* e) { t[0] = -e[0]; t[1] = -e[1]; }
+static void lb_norm(double* t, const double* e) {
+    double r = e[0], n = e[1];
+    r = r * r + n * n;
+    if(0.0 < r) r = 1.0 / sqrt(r);
+    t[0] = e[0] * r; t[1] = e[1] * r;
+}
+static double lb_dot(const double* t, const double* e) { return t[0] * e[0] + t[1] * e[1]; }
+/* distance(): Math.hypot(dx,dy) - mario's hypot is sqrt(sum of squares). */
+static double lb_dist(const double* t, const double* e) {
+    double r = e[0] - t[0], n = e[1] - t[1];
+    return sqrt(r * r + n * n);
+}
+/* perpCounterClockwise: transformMat2 with (0,1,-1,0); clockwise (0,-1,1,0). */
+static void lb_perp_ccw(double* t, const double* e) {
+    double n = e[0], i = e[1];
+    t[0] = 0.0 * n + -1.0 * i;
+    t[1] = 1.0 * n + 0.0 * i;
+}
+static void lb_perp_cw(double* t, const double* e) {
+    double n = e[0], i = e[1];
+    t[0] = 0.0 * n + 1.0 * i;
+    t[1] = -1.0 * n + 0.0 * i;
+}
+/* angle(): the zero-length factor is the length itself (0), not 1. */
+static double lb_angle(const double* t, const double* e) {
+    double r = t[0], tt = t[1], n = e[0], ee = e[1];
+    double i = r * r + tt * tt, a = n * n + ee * ee;
+    r = (r * n + tt * ee) * (0.0 < i ? 1.0 / sqrt(i) : i) * (0.0 < a ? 1.0 / sqrt(a) : a);
+    if(1.0 < r) return 0.0;
+    if(r < -1.0) return M_PI;
+    return acos(r);
+}
+static void lb_rotate(double* t, const double* e, double ang) {
+    double i = e[0], ee = e[1];
+    double a = sin(ang), n = cos(ang);
+    t[0] = i * n - ee * a;
+    t[1] = i * a + ee * n;
+}
+/* l.OM / l.xM */
+static void lb_OM(double* t, const double* e, const double* r) {
+    lb_sub(t, e, r); lb_norm(t, t); lb_perp_ccw(t, t);
+}
+static void lb_xM(double* t, const double* e, const double* r) {
+    lb_add(t, e, r);
+    if(!(t[0] == 0.0 && t[1] == 0.0)) lb_norm(t, t);
+}
+
+/* Emission state: scratch vertices (7 doubles each, the Mb layout) and
+ * triangle indices, plus the bucket's running length/e1/e2/e3. Capacity is
+ * checked once up front; a refusal returns NULL and JS runs the original. */
+typedef struct {
+    double*  v;
+    uint32_t* ix;
+    uint32_t nv, ni, vcap, icap;
+    int64_t L0, M0;         /* _b.length / Qx.length at entry */
+    int e1, e2, e3;
+    int ok;
+} lb_emit_t;
+
+static void lb_vert(lb_emit_t* em, const double* pos, const double* nrm, double d, const double* ext) {
+    if(em->nv >= em->vcap) { em->ok = 0; return; }
+    double* p = em->v + (size_t)em->nv * 7;
+    p[0] = pos[0]; p[1] = pos[1]; p[2] = nrm[0]; p[3] = nrm[1];
+    p[4] = d; p[5] = ext[0]; p[6] = ext[1];
+    em->nv++;
+}
+static void lb_tri(lb_emit_t* em, int a, int b, int c) {
+    if(em->ni + 3 > em->icap) { em->ok = 0; return; }
+    em->ix[em->ni] = (uint32_t)a; em->ix[em->ni + 1] = (uint32_t)b; em->ix[em->ni + 2] = (uint32_t)c;
+    em->ni += 3;
+}
+/* the two-triangle block shared by IM's non-start bevel/round/miter arms */
+static void lb_two_tris(lb_emit_t* em) {
+    int64_t len = em->L0 + em->nv;
+    em->e3 = (int)(len - 2); em->e2 = em->e3 - 1; em->e1 = em->e2 - 1;
+    lb_tri(em, em->e1, em->e2, em->e3);
+    em->e1 = em->e2; em->e2 = em->e3; em->e3 = em->e3 + 1;
+    lb_tri(em, em->e1, em->e2, em->e3);
+}
+/* SM: two vertices (left/right extruded normals). */
+static void lb_SM(lb_emit_t* em, const double* pos, const double* nrm, double d,
+                  double f, double c, const double* dir) {
+    double left[2], right[2], off[2];
+    lb_copy(left, nrm);
+    lb_copy(right, nrm);
+    lb_scale(right, nrm, -1.0);
+    off[0] = 0.0; off[1] = 0.0;
+    if(f != 0.0) {
+        double o2[2];
+        lb_perp_ccw(o2, left);
+        lb_scale(off, o2, f);
+        lb_add(left, off, left);
+    }
+    off[0] = 0.0; off[1] = 0.0;
+    if(c != 0.0) {
+        double o2[2];
+        lb_perp_cw(o2, right);
+        lb_scale(off, o2, c);
+        lb_add(right, off, right);
+    }
+    lb_vert(em, pos, left, d, dir);
+    lb_vert(em, pos, right, d, dir);
+}
+/* CM: center vertex + two (possibly negated) normal vertices, one triangle. */
+static void lb_CM(lb_emit_t* em, const double* pos, const double* cn, const double* nn, double d) {
+    double zero[2] = {0.0, 0.0}, c[2], n[2];
+    lb_copy(c, cn); lb_copy(n, nn);
+    double cr = c[0] * n[1] - c[1] * n[0];
+    lb_vert(em, pos, zero, d, zero);
+    if(0.0 < cr) { lb_neg(c, c); lb_neg(n, n); }
+    lb_vert(em, pos, c, d, zero);
+    lb_vert(em, pos, n, d, zero);
+    int64_t len = em->L0 + em->nv;
+    em->e3 = (int)(len - 1); em->e2 = em->e3 - 1; em->e1 = em->e2 - 1;
+    lb_tri(em, em->e1, em->e2, em->e3);
+}
+/* DI: round-join fan - center vertex, then the rotated-normal arc. */
+static void lb_DI(lb_emit_t* em, const double* pos, const double* cn, const double* nn, double d) {
+    double c[2], n[2], zero[2] = {0.0, 0.0};
+    lb_copy(c, cn); lb_copy(n, nn);
+    double ang = lb_angle(c, n);
+    double cr = c[0] * n[1] - c[1] * n[0];
+    int ccw = (0.0 < cr);
+    int cap = (int)(ang / LB_MIN_ROUND) + 4;
+    if(cap < 4) cap = 4;
+    double* arc = (double*)mario_malloc(sizeof(double) * 2 * (size_t)cap);
+    if(arc == NULL) { em->ok = 0; return; }
+    int no = 0;
+    lb_copy(arc, c); no++;
+    for(double s = LB_MIN_ROUND; s < ang; s += LB_MIN_ROUND) {
+        if(no >= cap) { em->ok = 0; break; }
+        lb_rotate(arc + 2 * no, c, ccw ? s : -s);
+        no++;
+    }
+    if(em->ok) { lb_copy(arc + 2 * no, n); no++; }
+    if(em->ok && ccw)
+        for(int i = 0; i < no; i++) lb_neg(arc + 2 * i, arc + 2 * i);
+    if(em->ok) {
+        lb_vert(em, pos, zero, d, zero);
+        int64_t f = em->L0 + em->nv - 1;
+        lb_vert(em, pos, arc, d, zero);
+        em->e3 = (int)(em->L0 + em->nv - 1); em->e2 = em->e3 - 1;
+        for(int k = 1; k < no; k++) {
+            lb_vert(em, pos, arc + 2 * k, d, zero);
+            em->e3 = (int)(em->L0 + em->nv - 1); em->e2 = em->e3 - 1;
+            lb_tri(em, (int)f, em->e2, em->e3);
+        }
+    }
+    mario_free(arc);
+}
+/* IM: join/cap dispatcher - the bundle's exact branch structure. */
+static void lb_IM(lb_emit_t* em, const double* pos, const double* cn, const double* nn,
+                  double d, const double* dir, int start, double o, const char* join) {
+    double jn[2] = {0.0, 0.0};
+    lb_xM(jn, cn, nn);
+    double u = lb_dot(jn, cn);
+    if(u == 0.0) { em->ok = 0; return; }   /* 1/u would be Infinity: refuse */
+    lb_scale(jn, jn, 1.0 / u);
+    double f = 0.0, c = 0.0;
+    if(o != 0.0) { f = o; c = o; }
+    int bev = (strcmp(join, "bevel") == 0) ||
+              (strcmp(join, "miter") == 0 && u < LB_COS_HALF_SHARP);
+    if(bev) {
+        if(start) lb_SM(em, pos, nn, d, f, c, dir);
+        else {
+            lb_SM(em, pos, cn, d, f, c, dir);
+            lb_two_tris(em);
+            lb_CM(em, pos, cn, nn, d);
+        }
+    } else if(strcmp(join, "round") == 0) {
+        if(start) lb_SM(em, pos, nn, d, f, c, dir);
+        else {
+            lb_SM(em, pos, cn, d, f, c, dir);
+            lb_two_tris(em);
+            lb_DI(em, pos, cn, nn, d);
+        }
+    } else {
+        lb_SM(em, pos, jn, d, f, c, dir);
+        if(!start) lb_two_tris(em);
+    }
+}
+
+/* __ewebLB(bucket, path, x, cap, join) -> {Iw, distance}, or NULL when the
+ * kernel refuses (non-array/non-finite path, missing buffers, capacity too
+ * small) so the wrapper falls back to the original JS hb. The wrapper owns
+ * the hb prologue (distance$1 reset, opts defaults, "auto"->"miter" mutation,
+ * lineJoin/lineCap module globals); the kernel starts at the vertex loop. */
+static var_t* native_ewebLB(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    var_t* bucket = js_arg(env, 0);
+    var_t* path   = js_arg(env, 1);
+    double x      = js_arg_num(env, 2);
+    var_t* capv   = js_arg(env, 3);
+    var_t* joinv  = js_arg(env, 4);
+    const int kdbg = getenv("MARIO_LBKDBG") != NULL;
+    if(bucket == NULL || path == NULL || !path->is_array) { if(kdbg) fprintf(stderr, "[lbk] SHAPE\n"); return NULL; }
+    uint32_t a = var_array_size(path);
+    if(a < 4 || (a & 1) != 0) { if(kdbg) fprintf(stderr, "[lbk] LEN a=%u\n", a); return NULL; }
+    const char* cap  = (capv != NULL && capv->type == V_STRING) ? var_get_str(capv) : "butt";
+    const char* join = (joinv != NULL && joinv->type == V_STRING) ? var_get_str(joinv) : "miter";
+    var_t* b = var_find_own_member_var(bucket, "_b");
+    var_t* q = var_find_own_member_var(bucket, "Qx");
+    if(b == NULL || q == NULL) { if(kdbg) fprintf(stderr, "[lbk] BQ b=%d q=%d\n", b != NULL, q != NULL); return NULL; }
+    int64_t L  = var_get_int64(var_find_own_member_var(b, "length"));
+    int64_t yM = var_get_int64(var_find_own_member_var(b, "yM"));
+    int64_t M  = var_get_int64(var_find_own_member_var(q, "length"));
+    int64_t yq = var_get_int64(var_find_own_member_var(q, "yM"));
+    uint32_t ml = 0, ul = 0;
+    float*    mb = (float*)(void*)sdf_ta_raw(var_find_own_member_var(b, "Mb"), &ml);
+    uint32_t* ui = (uint32_t*)(void*)sdf_ta_raw(var_find_own_member_var(q, "UI"), &ul);
+    if(mb == NULL || ui == NULL || L < 0 || M < 0) { if(kdbg) fprintf(stderr, "[lbk] BUF mb=%d ui=%d L=%lld M=%lld\n", mb != NULL, ui != NULL, (long long)L, (long long)M); return NULL; }
+    if((uint64_t)L * 28u > ml || (uint64_t)M * 12u > ul) { if(kdbg) fprintf(stderr, "[lbk] VIEW L=%lld ml=%u M=%lld ul=%u\n", (long long)L, ml, (long long)M, ul); return NULL; }
+    uint32_t np = a / 2;
+    /* worst-case emission bound: per point two IM arms (2+3+fan vertices);
+     * the fan is bounded by PI/minRoundAngle+2. Refuse instead of growing. */
+    uint64_t vneed = (uint64_t)np * 80u + 8u;
+    uint64_t ineed = vneed * 3u;
+    if((uint64_t)L + vneed > (uint64_t)yM || (uint64_t)M + ineed > (uint64_t)yq) {
+        if(getenv("MARIO_LBKDBG") != NULL)
+            fprintf(stderr, "[lbk] CAP L=%lld vneed=%llu yM=%lld M=%lld ineed=%llu yq=%lld\n",
+                (long long)L, (unsigned long long)vneed, (long long)yM,
+                (long long)M, (unsigned long long)ineed, (long long)yq);
+        return NULL;
+    }
+    if(vneed > 4u * 1024u * 1024u) return NULL;
+    double* pts = (double*)mario_malloc(sizeof(double) * a);
+    double* vs  = (double*)mario_malloc(sizeof(double) * 7u * (size_t)vneed);
+    uint32_t* is = (uint32_t*)mario_malloc(sizeof(uint32_t) * (size_t)ineed);
+    if(pts == NULL || vs == NULL || is == NULL) {
+        if(pts != NULL) mario_free(pts);
+        if(vs != NULL) mario_free(vs);
+        if(is != NULL) mario_free(is);
+        return NULL;
+    }
+    for(uint32_t i = 0; i < a; i++) {
+        var_t* el = var_array_get_var(path, (int32_t)i);
+        if(el == NULL || !var_is_number(el)) { if(kdbg) fprintf(stderr, "[lbk] EL i=%u\n", i); mario_free(pts); mario_free(vs); mario_free(is); return NULL; }
+        double v = var_get_float64(el);
+        if(!isfinite(v)) { if(kdbg) fprintf(stderr, "[lbk] NAN i=%u\n", i); mario_free(pts); mario_free(vs); mario_free(is); return NULL; }
+        pts[i] = v;
+    }
+    lb_emit_t em;
+    em.v = vs; em.ix = is;
+    em.nv = 0; em.ni = 0;
+    em.vcap = (uint32_t)vneed; em.icap = (uint32_t)ineed;
+    em.L0 = L; em.M0 = M;
+    em.e1 = var_get_int(var_find_own_member_var(bucket, "e1"));
+    em.e2 = var_get_int(var_find_own_member_var(bucket, "e2"));
+    em.e3 = var_get_int(var_find_own_member_var(bucket, "e3"));
+    em.ok = 1;
+    double cur[2], nxt[2], prev[2], cn[2], nn[2], nd[2], cd[2], neg[2];
+    double dist = 0.0;
+    int sq = (strcmp(cap, "square") == 0), rd = (strcmp(cap, "round") == 0);
+    for(uint32_t i = 0; i < a && em.ok; i += 2) {
+        if(i == 0) {
+            cur[0] = pts[i]; cur[1] = pts[i + 1];
+            nxt[0] = pts[i + 2]; nxt[1] = pts[i + 3];
+            lb_OM(nn, nxt, cur);
+            lb_copy(cn, nn);
+            lb_sub(nd, nxt, cur); lb_norm(nd, nd);
+            if(sq) lb_IM(&em, cur, cn, nn, dist, nd, 1, x, "bevel");
+            else {
+                if(rd) {
+                    lb_copy(neg, cn); lb_neg(neg, cn);
+                    lb_DI(&em, cur, neg, cn, dist);
+                }
+                lb_IM(&em, cur, cn, nn, dist, nd, 1, 0.0, "bevel");
+            }
+            lb_copy(cd, nd);
+            lb_copy(prev, cur);
+        } else if(i == a - 2) {
+            cur[0] = pts[i]; cur[1] = pts[i + 1];
+            dist += lb_dist(cur, prev);
+            if(sq) lb_IM(&em, cur, cn, nn, dist, nd, 0, -1.0 * x, "miter");
+            else if(rd) {
+                lb_IM(&em, cur, cn, nn, dist, nd, 0, 0.0, "miter");
+                lb_copy(neg, nn); lb_neg(neg, nn);
+                lb_DI(&em, cur, nn, neg, dist);
+            } else lb_IM(&em, cur, cn, nn, dist, cd, 0, 0.0, "miter");
+        } else {
+            cur[0] = pts[i]; cur[1] = pts[i + 1];
+            nxt[0] = pts[i + 2]; nxt[1] = pts[i + 3];
+            lb_OM(nn, nxt, cur);
+            if(!(nn[0] == 0.0 && nn[1] == 0.0)) {
+                dist += lb_dist(cur, prev);
+                lb_sub(nd, nxt, cur); lb_norm(nd, nd);
+                lb_IM(&em, cur, cn, nn, dist, cd, 0, 0.0, join);
+                lb_IM(&em, cur, cn, nn, dist, nd, 1, 0.0, join);
+                lb_copy(prev, cur);
+                lb_copy(cn, nn);
+                lb_copy(cd, nd);
+            }
+        }
+    }
+    var_t* ret = NULL;
+    if(em.ok) {
+        /* Build the result FIRST, under gc_defer: a newborn object whose only
+         * reference is this C frame can be swept by a GC tripped inside
+         * var_new_int/var_new_float64 (nav_get_languages precedent), and
+         * var_new itself returns NULL under memory pressure. Constructing
+         * after the buffer writes meant a lost result still advanced _b.length
+         * and the JS fallback appended a SECOND copy (lbdiag3: L=24->60->76
+         * with every call "refused"). No side effect unless ret exists.
+         * var_new_obj, NOT var_new: a bare var_new stays V_UNDEF even after
+         * var_add members, so JS read the result as undefined and every call
+         * "refused" while the kernel had already written (lbdiag5 OK nv=4). */
+        vm->gc.gc_defer++;
+        ret = var_new_obj(vm, NULL, NULL, NULL);
+        if(ret != NULL) {
+            var_add(ret, "Iw", var_new_int(vm, (int)(em.ni)));
+            var_add(ret, "distance", var_new_float64(vm, dist));
+        }
+        vm->gc.gc_defer--;
+        if(ret == NULL) {
+            if(getenv("MARIO_LBKDBG") != NULL)
+                fprintf(stderr, "[lbk] RETNULL nv=%u ni=%u\n", em.nv, em.ni);
+        } else {
+            /* direct write into the raw buffers: capacity was checked up front,
+             * so no StructArray.resize/mM() view rebuild is needed. */
+            for(uint32_t k = 0; k < em.nv; k++) {
+                const double* p = vs + (size_t)k * 7;
+                float* o = mb + (size_t)(L + k) * 7;
+                o[0] = (float)p[0]; o[1] = (float)p[1]; o[2] = (float)p[2]; o[3] = (float)p[3];
+                o[4] = (float)p[4]; o[5] = (float)p[5]; o[6] = (float)p[6];
+            }
+            memcpy(ui + (size_t)M * 3, is, sizeof(uint32_t) * em.ni);
+            var_set_int64(var_find_own_member_var(b, "length"), L + em.nv);
+            var_set_int64(var_find_own_member_var(q, "length"), M + em.ni / 3);
+            /* var_add REPLACE, not var_set_int in place: the ctor's chained
+             * `this.e1=this.e2=this.e3=-1` can leave the three members sharing
+             * one numeric box, so an in-place set of e1 is clobbered by the
+             * e2/e3 sets that follow (lbgate9: e1w=21 read back 23 = e3).
+             * Replacing each member with a fresh var breaks the alias. */
+            var_add(bucket, "e1", var_new_int(vm, em.e1));
+            var_add(bucket, "e2", var_new_int(vm, em.e2));
+            var_add(bucket, "e3", var_new_int(vm, em.e3));
+            if(kdbg) { static int s_okn = 0; if(s_okn < 3) { s_okn++; var_t* e1v = var_find_own_member_var(bucket, "e1"); fprintf(stderr, "[lbk] OK nv=%u ni=%u L=%lld e1w=%d e1r=%d\n", em.nv, em.ni, (long long)L, em.e1, e1v != NULL ? var_get_int(e1v) : -999); } }
+        }
+    } else if(getenv("MARIO_LBKDBG") != NULL) {
+        fprintf(stderr, "[lbk] EMFAIL nv=%u ni=%u vcap=%u icap=%u\n", em.nv, em.ni, em.vcap, em.icap);
+    }
+    mario_free(pts); mario_free(vs); mario_free(is);
+    return ret;
+}
+
+/* ---- earcut C port (bundle's mapbox earcut, minified names kept in comments)
+ * for __ewebFillNx. Field map: NM=prev, DM/RM=z-order prev/next, LM=steiner.
+ * FP_CONTRACT OFF: clang arm64 fuses a*b<=c*d in area/pointInTriangle into
+ * fma and flips critical comparisons vs the JS engine (ec_stress precedent:
+ * 2/600 random cases). The port must stay bit-identical to earcut_1. */
+#pragma STDC FP_CONTRACT OFF
+typedef struct ec_node {
+    int32_t i;
+    double x, y;
+    int32_t z;
+    struct ec_node *prev, *next, *zp, *zn;
+    int steiner;
+} ec_node;
+
+typedef struct {
+    ec_node* pool;
+    uint32_t used, cap;
+    uint32_t dataLen;
+    int ok;
+    uint32_t steps;   /* fbgate3: first Nx (len=12) hung the worker - ENTRY
+                       * logged, POST never. Budget every ring walk so a port
+                       * bug refuses (observable) instead of spinning. */
+} ec_arena;
+
+static ec_node* ec_new(ec_arena* ar, int32_t i, double x, double y) {
+    if(ar->used >= ar->cap) { ar->ok = 0; return NULL; }
+    ec_node* n = &ar->pool[ar->used++];
+    n->i = i; n->x = x; n->y = y; n->z = 0;
+    n->prev = n->next = n->zp = n->zn = NULL;
+    n->steiner = 0;
+    return n;
+}
+static double ec_area(const ec_node* p, const ec_node* q, const ec_node* r) {
+    return (q->y - p->y) * (r->x - q->x) - (q->x - p->x) * (r->y - q->y);
+}
+static int ec_equals(const ec_node* a, const ec_node* b) {
+    return a->x == b->x && a->y == b->y;
+}
+static int ec_sign(double v) { return 0.0 < v ? 1 : v < 0.0 ? -1 : 0; }
+static void ec_remove(ec_node* p) {
+    p->next->prev = p->prev;
+    p->prev->next = p->next;
+    if(p->zp) p->zp->zn = p->zn;
+    if(p->zn) p->zn->zp = p->zp;
+}
+static ec_node* ec_insert(ec_arena* ar, int32_t i, double x, double y, ec_node* last) {
+    ec_node* p = ec_new(ar, i, x, y);
+    if(p == NULL) return NULL;
+    if(last) {
+        p->next = last->next;
+        p->prev = last;
+        last->next->prev = p;
+        last->next = p;
+    } else {
+        p->prev = p;
+        p->next = p;
+    }
+    return p;
+}
+static double ec_signed_area(const double* data, uint32_t start, uint32_t end, uint32_t dim) {
+    double sum = 0.0;
+    uint32_t j = end - dim;
+    for(uint32_t i = start; i < end; i += dim) {
+        sum += (data[j] - data[i]) * (data[i + 1] + data[j + 1]);
+        j = i;
+    }
+    return sum;
+}
+static ec_node* ec_linked_list(ec_arena* ar, const double* data, uint32_t start, uint32_t end,
+                               uint32_t dim, int clockwise) {
+    ec_node* last = NULL;
+    if(clockwise == (0.0 < ec_signed_area(data, start, end, dim))) {
+        for(uint32_t i = start; i < end; i += dim)
+            last = ec_insert(ar, (int32_t)i, data[i], data[i + 1], last);
+    } else {
+        /* fbgate5 root cause: i was uint32_t and (int64_t)i ZERO-extends -
+         * the wrap at 0 became +4294967294, the guard stayed true and
+         * data[i] read ~34 GB out (SIGSEGV on every reverse-linked ring,
+         * e.g. the first len=12 rectangle). Keep the index SIGNED. */
+        for(int64_t i = (int64_t)end - (int64_t)dim; i >= (int64_t)start; i -= (int64_t)dim)
+            last = ec_insert(ar, (int32_t)i, data[i], data[i + 1], last);
+    }
+    if(last && ec_equals(last, last->next)) {
+        ec_remove(last);
+        last = last->next;
+    }
+    return last;
+}
+static ec_node* ec_filter_points(ec_arena* ar, ec_node* start, ec_node* end) {
+    if(!start) return start;
+    if(!end) end = start;
+    ec_node* p = start;
+    int again;
+    do {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return end; }
+        again = 0;
+        if(!p->steiner && (ec_equals(p, p->next) || 0.0 == ec_area(p->prev, p, p->next))) {
+            ec_remove(p);
+            p = end = p->prev;
+            if(p == p->next) break;
+            again = 1;
+        } else {
+            p = p->next;
+        }
+    } while(again || p != end);
+    return end;
+}
+static int ec_point_in_triangle(double ax, double ay, double bx, double by,
+                                double cx, double cy, double px, double py) {
+    /* Bundle term order (fbgate1 blank root cause: the first term was a
+     * wrong rearrangement - triangle (0,0),(1,0),(0,1) with exterior point
+     * (1,1) tested INSIDE, isEar rejected valid ears, fills went blank):
+     * (ax-px)*(cy-py)<=(cx-px)*(ay-py) && (bx-px)*(ay-py)<=(ax-px)*(by-py)
+     * && (cx-px)*(by-py)<=(bx-px)*(cy-py). */
+    return (ax - px) * (cy - py) <= (cx - px) * (ay - py) &&
+           (bx - px) * (ay - py) <= (ax - px) * (by - py) &&
+           (cx - px) * (by - py) <= (bx - px) * (cy - py);
+}
+static int ec_on_segment(const ec_node* p, const ec_node* q, const ec_node* r) {
+    double lox = p->x < r->x ? p->x : r->x, hix = p->x < r->x ? r->x : p->x;
+    double loy = p->y < r->y ? p->y : r->y, hiy = p->y < r->y ? r->y : p->y;
+    return q->x <= hix && q->x >= lox && q->y <= hiy && q->y >= loy;
+}
+static int ec_intersects(const ec_node* p1, const ec_node* q1, const ec_node* p2, const ec_node* q2) {
+    int s1 = ec_sign(ec_area(p1, q1, p2)), s2 = ec_sign(ec_area(p1, q1, q2));
+    int s3 = ec_sign(ec_area(p2, q2, p1)), s4 = ec_sign(ec_area(p2, q2, q1));
+    return (s1 != s2 && s3 != s4) ||
+           (s1 == 0 && ec_on_segment(p1, p2, q1)) ||
+           (s2 == 0 && ec_on_segment(p1, q2, q1)) ||
+           (s3 == 0 && ec_on_segment(p2, p1, q2)) ||
+           (s4 == 0 && ec_on_segment(p2, q1, q2));
+}
+static int ec_locally_inside(const ec_node* a, const ec_node* b) {
+    return ec_area(a->prev, a, a->next) < 0.0
+        ? 0.0 <= ec_area(a, b, a->next) && 0.0 <= ec_area(a, a->prev, b)
+        : ec_area(a, b, a->prev) < 0.0 || ec_area(a, a->next, b) < 0.0;
+}
+static int ec_middle_inside(ec_arena* ar, const ec_node* a, const ec_node* b) {
+    const ec_node* p = a;
+    int inside = 0;
+    double px = (a->x + b->x) / 2.0, py = (a->y + b->y) / 2.0;
+    do {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return 0; }
+        if(((p->y > py) != (p->next->y > py)) && p->next->y != p->y &&
+           px < (p->next->x - p->x) * (py - p->y) / (p->next->y - p->y) + p->x)
+            inside = !inside;
+        p = p->next;
+    } while(p != a);
+    return inside;
+}
+static int ec_intersects_polygon(ec_arena* ar, const ec_node* a, const ec_node* b) {
+    const ec_node* p = a;
+    do {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return 0; }
+        if(p->i != a->i && p->next->i != a->i && p->i != b->i && p->next->i != b->i &&
+           ec_intersects(p, p->next, a, b)) return 1;
+        p = p->next;
+    } while(p != a);
+    return 0;
+}
+static int ec_sector_contains_sector(const ec_node* a, const ec_node* b) {
+    return ec_area(a->prev, a, b->prev) < 0.0 && ec_area(b->next, a, a->next) < 0.0;
+}
+static int ec_is_valid_diagonal(ec_arena* ar, const ec_node* a, const ec_node* b) {
+    return a->next->i != b->i && a->prev->i != b->i && !ec_intersects_polygon(ar, a, b) &&
+           ((ec_locally_inside(a, b) && ec_locally_inside(b, a) && ec_middle_inside(ar, a, b) &&
+             (ec_area(a->prev, a, b->prev) != 0.0 || ec_area(a, b->prev, b) != 0.0)) ||
+            (ec_equals(a, b) && 0.0 < ec_area(a->prev, a, a->next) && 0.0 < ec_area(b->prev, b, b->next)));
+}
+static ec_node* ec_split_polygon(ec_arena* ar, ec_node* a, ec_node* b) {
+    ec_node* a2 = ec_new(ar, a->i, a->x, a->y);
+    ec_node* b2 = ec_new(ar, b->i, b->x, b->y);
+    if(a2 == NULL || b2 == NULL) return NULL;
+    ec_node* an = a->next, *bp = b->prev;
+    a->next = b; b->prev = a;
+    a2->next = an; an->prev = a2;
+    b2->next = a2; a2->prev = b2;
+    bp->next = b2; b2->prev = bp;
+    return b2;
+}
+static int32_t ec_zorder(double x, double y, double minx, double miny, double inv) {
+    int32_t ix = (int32_t)((x - minx) * inv);
+    int32_t iy = (int32_t)((y - miny) * inv);
+    ix = (ix | (ix << 8)) & 16711935;
+    ix = (ix | (ix << 4)) & 252645135;
+    ix = (ix | (ix << 2)) & 858993459;
+    ix = (ix | (ix << 1)) & 1431655765;
+    iy = (iy | (iy << 8)) & 16711935;
+    iy = (iy | (iy << 4)) & 252645135;
+    iy = (iy | (iy << 2)) & 858993459;
+    iy = (iy | (iy << 1)) & 1431655765;
+    return ix | (iy << 1);
+}
+static void ec_sort_linked(ec_arena* ar, ec_node* list) {
+    uint32_t numMerges;
+    int32_t inSize = 1;
+    do {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return; }
+        ec_node* p = list;
+        list = NULL;
+        ec_node* tail = NULL;
+        numMerges = 0;
+        while(p) {
+            numMerges++;
+            ec_node* q = p;
+            int32_t psize = 0;
+            for(int32_t i = 0; i < inSize; i++) {
+                psize++;
+                q = q->zn;
+                if(!q) break;
+            }
+            int32_t qsize = inSize;
+            while(0 < psize || (0 < qsize && q)) {
+                if(++ar->steps > 2000000u) { ar->ok = 0; return; }
+                ec_node* e;
+                if(psize != 0 && (qsize == 0 || !q || p->z <= q->z)) {
+                    e = p; p = p->zn; psize--;
+                } else {
+                    e = q; q = q->zn; qsize--;
+                }
+                if(tail) tail->zn = e; else list = e;
+                e->zp = tail;
+                tail = e;
+            }
+            p = q;
+        }
+        tail->zn = NULL;
+        inSize *= 2;
+    } while(1 < numMerges);
+}
+static void ec_index_curve(ec_arena* ar, ec_node* start, double minx, double miny, double inv) {
+    ec_node* p = start;
+    do {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return; }
+        if(p->z == 0) p->z = ec_zorder(p->x, p->y, minx, miny, inv);
+        p->zp = p->prev;
+        p->zn = p->next;
+        p = p->next;
+    } while(p != start);
+    p->zp->zn = NULL;
+    p->zp = NULL;
+    ec_sort_linked(ar, p);
+}
+static int ec_is_ear(ec_arena* ar, ec_node* ear) {
+    const ec_node* a = ear->prev, *b = ear, *c = ear->next;
+    if(0.0 <= ec_area(a, b, c)) return 0;
+    double minx = a->x < b->x ? (a->x < c->x ? a->x : c->x) : (b->x < c->x ? b->x : c->x);
+    double miny = a->y < b->y ? (a->y < c->y ? a->y : c->y) : (b->y < c->y ? b->y : c->y);
+    double maxx = b->x < a->x ? (c->x < a->x ? a->x : c->x) : (c->x < b->x ? b->x : c->x);
+    double maxy = b->y < a->y ? (c->y < a->y ? a->y : c->y) : (c->y < b->y ? b->y : c->y);
+    const ec_node* p = c->next;
+    while(p != a) {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return 0; }
+        if(p->x >= minx && p->x <= maxx && p->y >= miny && p->y <= maxy &&
+           ec_point_in_triangle(a->x, a->y, b->x, b->y, c->x, c->y, p->x, p->y) &&
+           0.0 <= ec_area(p->prev, p, p->next)) return 0;
+        p = p->next;
+    }
+    return 1;
+}
+static int ec_is_ear_hashed(ec_arena* ar, ec_node* ear, double minx, double miny, double inv) {
+    const ec_node* a = ear->prev, *b = ear, *c = ear->next;
+    if(0.0 <= ec_area(a, b, c)) return 0;
+    double minx0 = a->x < b->x ? (a->x < c->x ? a->x : c->x) : (b->x < c->x ? b->x : c->x);
+    double miny0 = a->y < b->y ? (a->y < c->y ? a->y : c->y) : (b->y < c->y ? b->y : c->y);
+    double maxx0 = b->x < a->x ? (c->x < a->x ? a->x : c->x) : (c->x < b->x ? b->x : c->x);
+    double maxy0 = b->y < a->y ? (c->y < a->y ? a->y : c->y) : (c->y < b->y ? b->y : c->y);
+    int32_t pmin = ec_zorder(minx0, miny0, minx, miny, inv);
+    int32_t pmax = ec_zorder(maxx0, maxy0, minx, miny, inv);
+    ec_node* p = ear->zp, *n = ear->zn;
+    while(p && p->z >= pmin && n && n->z <= pmax) {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return 0; }
+        if(p->x >= minx0 && p->x <= maxx0 && p->y >= miny0 && p->y <= maxy0 &&
+           p != a && p != c &&
+           ec_point_in_triangle(a->x, a->y, b->x, b->y, c->x, c->y, p->x, p->y) &&
+           0.0 <= ec_area(p->prev, p, p->next)) return 0;
+        p = p->zp;
+        if(n->x >= minx0 && n->x <= maxx0 && n->y >= miny0 && n->y <= maxy0 &&
+           n != a && n != c &&
+           ec_point_in_triangle(a->x, a->y, b->x, b->y, c->x, c->y, n->x, n->y) &&
+           0.0 <= ec_area(n->prev, n, n->next)) return 0;
+        n = n->zn;
+    }
+    while(p && p->z >= pmin) {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return 0; }
+        if(p->x >= minx0 && p->x <= maxx0 && p->y >= miny0 && p->y <= maxy0 &&
+           p != a && p != c &&
+           ec_point_in_triangle(a->x, a->y, b->x, b->y, c->x, c->y, p->x, p->y) &&
+           0.0 <= ec_area(p->prev, p, p->next)) return 0;
+        p = p->zp;
+    }
+    while(n && n->z <= pmax) {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return 0; }
+        if(n->x >= minx0 && n->x <= maxx0 && n->y >= miny0 && n->y <= maxy0 &&
+           n != a && n != c &&
+           ec_point_in_triangle(a->x, a->y, b->x, b->y, c->x, c->y, n->x, n->y) &&
+           0.0 <= ec_area(n->prev, n, n->next)) return 0;
+        n = n->zn;
+    }
+    return 1;
+}
+static ec_node* ec_cure_local_intersections(ec_arena* ar, ec_node* start, uint32_t* out, uint32_t* onum,
+                                            uint32_t dim, uint32_t ocap) {
+    ec_node* p = start;
+    do {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return NULL; }
+        const ec_node* a = p->prev, *b = p->next->next;
+        if(!ec_equals(a, b) && ec_intersects(a, p, p->next, b) &&
+           ec_locally_inside(a, b) && ec_locally_inside(b, a)) {
+            if(*onum + 3 > ocap) { ar->ok = 0; return NULL; }
+            out[(*onum)++] = (uint32_t)(a->i / (int32_t)dim);
+            out[(*onum)++] = (uint32_t)(p->i / (int32_t)dim);
+            out[(*onum)++] = (uint32_t)(b->i / (int32_t)dim);
+            ec_remove(p);
+            ec_remove(p->next);
+            p = start = b;
+        }
+        p = p->next;
+    } while(p != start);
+    return ec_filter_points(ar, p, NULL);
+}
+static void ec_earcut_linked(ec_arena* ar, ec_node* ear, uint32_t* out, uint32_t* onum,
+                             uint32_t dim, double minx, double miny, double inv, int pass, uint32_t ocap);
+static void ec_split_earcut(ec_arena* ar, ec_node* start, uint32_t* out, uint32_t* onum,
+                            uint32_t dim, double minx, double miny, double inv, uint32_t ocap) {
+    ec_node* a = start;
+    do {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return; }
+        ec_node* b = a->next->next;
+        while(b != a->prev) {
+            if(++ar->steps > 2000000u) { ar->ok = 0; return; }
+            if(a->i != b->i && ec_is_valid_diagonal(ar, a, b)) {
+                ec_node* c = ec_split_polygon(ar, a, b);
+                if(c == NULL || !ar->ok) return;
+                a = ec_filter_points(ar, a, a->next);
+                c = ec_filter_points(ar, c, c->next);
+                ec_earcut_linked(ar, a, out, onum, dim, minx, miny, inv, 0, ocap);
+                ec_earcut_linked(ar, c, out, onum, dim, minx, miny, inv, 0, ocap);
+                return;
+            }
+            b = b->next;
+        }
+        a = a->next;
+    } while(a != start);
+}
+static void ec_earcut_linked(ec_arena* ar, ec_node* ear, uint32_t* out, uint32_t* onum,
+                             uint32_t dim, double minx, double miny, double inv, int pass, uint32_t ocap) {
+    if(!ear || !ar->ok) return;
+    if(!pass && inv) ec_index_curve(ar, ear, minx, miny, inv);
+    ec_node* stop = ear;
+    while(ear->prev != ear->next && ar->ok) {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return; }
+        ec_node* prev = ear->prev, *next = ear->next;
+        int isear = inv ? ec_is_ear_hashed(ar, ear, minx, miny, inv) : ec_is_ear(ar, ear);
+        if(isear) {
+            if(*onum + 3 > ocap) { ar->ok = 0; return; }
+            out[(*onum)++] = (uint32_t)(prev->i / (int32_t)dim);
+            out[(*onum)++] = (uint32_t)(ear->i / (int32_t)dim);
+            out[(*onum)++] = (uint32_t)(next->i / (int32_t)dim);
+            ec_remove(ear);
+            ear = next->next;
+            stop = next->next;
+        } else {
+            ear = next;
+            if(ear == stop) {
+                if(!pass) {
+                    ec_earcut_linked(ar, ec_filter_points(ar, ear, NULL), out, onum, dim, minx, miny, inv, 1, ocap);
+                } else if(pass == 1) {
+                    /* bundle: cureLocalIntersections(filterPoints(t),...) -
+                     * the PRE-filter is part of the pass-1 arm. */
+                    ec_node* cured = ec_cure_local_intersections(ar, ec_filter_points(ar, ear, NULL), out, onum, dim, ocap);
+                    ec_earcut_linked(ar, cured, out, onum, dim, minx, miny, inv, 2, ocap);
+                } else if(pass == 2) {
+                    ec_split_earcut(ar, ear, out, onum, dim, minx, miny, inv, ocap);
+                }
+                break;
+            }
+        }
+    }
+}
+static ec_node* ec_get_leftmost(ec_arena* ar, ec_node* start) {
+    ec_node* p = start, *left = start;
+    do {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return left; }
+        if(p->x < left->x || (p->x == left->x && p->y < left->y)) left = p;
+        p = p->next;
+    } while(p != start);
+    return left;
+}
+static ec_node* ec_find_hole_bridge(ec_arena* ar, ec_node* hole, ec_node* outer) {
+    ec_node* p = outer;
+    double hx = hole->x, hy = hole->y;
+    double best = -INFINITY;
+    ec_node* found = NULL;
+    do {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return NULL; }
+        if(hy <= p->y && hy >= p->next->y && p->next->y != p->y) {
+            double x = p->x + (hy - p->y) * (p->next->x - p->x) / (p->next->y - p->y);
+            if(x <= hx && best < x) {
+                found = p->x < p->next->x ? p : p->next;
+                best = x;
+                if(best == hx) return found;
+            }
+        }
+        p = p->next;
+    } while(p != outer);
+    if(!found) return NULL;
+    ec_node* stop = found;
+    double rx = found->x, ry = found->y;
+    double tan = INFINITY;
+    p = found;
+    do {
+        if(++ar->steps > 2000000u) { ar->ok = 0; return found; }
+        if(hx >= p->x && p->x >= rx && hx != p->x &&
+           ec_point_in_triangle(hy < ry ? hx : best, hy, rx, ry, hy < ry ? best : hx, hy, p->x, p->y)) {
+            double t = fabs(hy - p->y) / (hx - p->x);
+            if(ec_locally_inside(p, hole) &&
+               (t < tan || (t == tan && (p->x > found->x ||
+                (p->x == found->x && ec_sector_contains_sector(found, p)))))) {
+                found = p;
+                tan = t;
+            }
+        }
+        p = p->next;
+    } while(p != stop);
+    return found;
+}
+static ec_node* ec_eliminate_hole(ec_arena* ar, ec_node* hole, ec_node* outer) {
+    ec_node* bridge = ec_find_hole_bridge(ar, hole, outer);
+    if(!bridge) return outer;
+    ec_node* split = ec_split_polygon(ar, bridge, hole);
+    if(split == NULL || !ar->ok) return outer;
+    ec_filter_points(ar, split, split->next);
+    return ec_filter_points(ar, bridge, bridge->next);
+}
+static int ec_cmp_x(const void* va, const void* vb) {
+    const ec_node* a = *(const ec_node* const*)va;
+    const ec_node* b = *(const ec_node* const*)vb;
+    return a->x < b->x ? -1 : a->x > b->x ? 1 : 0;
+}
+static ec_node* ec_eliminate_holes(ec_arena* ar, const double* data, const uint32_t* holeIdx,
+                                   uint32_t holeN, ec_node* outer, uint32_t dim) {
+    uint32_t len = holeN;
+    ec_node** queue = (ec_node**)mario_malloc(sizeof(ec_node*) * (len ? len : 1));
+    if(queue == NULL) { ar->ok = 0; return outer; }
+    uint32_t qn = 0;
+    for(uint32_t i = 0; i < len; i++) {
+        uint32_t start = holeIdx[i] * dim;
+        uint32_t end = i < len - 1 ? holeIdx[i + 1] * dim : (uint32_t)0;
+        /* the bundle passes t.length as the last hole's end; the caller fixes
+         * end via dataLen below (kept identical to earcut's linkedList call). */
+        ec_node* list = ec_linked_list(ar, data, start, end ? end : ar->dataLen, dim, 0);
+        if(!ar->ok) break;
+        if(list == NULL) { ar->ok = 0; break; }
+        if(list == list->next) list->steiner = 1;
+        queue[qn++] = ec_get_leftmost(ar, list);
+    }
+    if(ar->ok && qn > 1) qsort(queue, qn, sizeof(ec_node*), ec_cmp_x);
+    for(uint32_t i = 0; i < qn && ar->ok; i++)
+        outer = ec_eliminate_hole(ar, queue[i], outer);
+    mario_free(queue);
+    return outer;
+}
+/* earcut(data, holeIdx, dim) -> malloc'd uint32 index array; *num set.
+ * Returns NULL on refusal (arena overflow / alloc failure). */
+static uint32_t* ec_earcut(const double* data, uint32_t dataLen, const uint32_t* holeIdx,
+                           uint32_t holeN, uint32_t dim, uint32_t* num) {
+    *num = 0;
+    uint32_t outerEnd = holeN ? holeIdx[0] * dim : dataLen;
+    ec_arena ar;
+    /* nodes: outer + holes + 2 per hole bridge + 2 per split; splits are
+     * bounded by the triangle count (<= dataLen/dim), so 4x+8 is generous. */
+    ar.cap = (dataLen / dim) * 4u + 8u;
+    ar.pool = (ec_node*)mario_malloc(sizeof(ec_node) * ar.cap);
+    if(ar.pool == NULL) return NULL;
+    ar.used = 0; ar.ok = 1; ar.dataLen = dataLen; ar.steps = 0;
+    ec_node* outer = ec_linked_list(&ar, data, 0, outerEnd, dim, 1);
+    uint32_t cap = (dataLen / dim) * 3u + 8u;
+    uint32_t* out = (uint32_t*)mario_malloc(sizeof(uint32_t) * cap);
+    if(outer == NULL || out == NULL || !ar.ok) {
+        mario_free(ar.pool);
+        if(out) mario_free(out);
+        return NULL;
+    }
+    if(outer->next != outer->prev) {
+        if(holeN) outer = ec_eliminate_holes(&ar, data, holeIdx, holeN, outer, dim);
+        double minx = 0, miny = 0, maxx = 0, maxy = 0, inv = 0;
+        if(ar.ok && dataLen > 80u * dim) {
+            minx = maxx = data[0];
+            miny = maxy = data[1];
+            for(uint32_t i = dim; i < outerEnd; i += dim) {
+                double x = data[i], y = data[i + 1];
+                if(x < minx) minx = x;
+                if(y < miny) miny = y;
+                if(x > maxx) maxx = x;
+                if(y > maxy) maxy = y;
+            }
+            double span = maxx - minx > maxy - miny ? maxx - minx : maxy - miny;
+            inv = span != 0.0 ? 32767.0 / span : 0.0;
+        }
+        if(ar.ok) ec_earcut_linked(&ar, outer, out, num, dim, minx, miny, inv, 0, cap);
+    }
+    mario_free(ar.pool);
+    if(!ar.ok || *num > cap) {
+        if(getenv("MARIO_FBKDBG") != NULL) {
+            fprintf(stderr, "[fbk] ECBUDGET len=%u hn=%u steps=%u num=%u\n",
+                dataLen, holeN, ar.steps, *num);
+            fprintf(stderr, "[fbk] ECDATA");
+            for(uint32_t i = 0; i < dataLen && i < 40u; i++) fprintf(stderr, " %.17g", data[i]);
+            fprintf(stderr, "\n");
+        }
+        mario_free(out); *num = 0; return NULL;
+    }
+    return out;
+}
+#pragma STDC FP_CONTRACT ON
+
+/* __ewebFillNx(bucket, coords, holes) -> appended triangle-index COUNT, or
+ * NULL to refuse (shape/capacity/alloc) so the wrapper falls back to the
+ * renamed __NxOrig. The hot CoreFillBucket.Nx: earcut_1 over the FLAT coord
+ * array, then Qx.kb/_b.kb append loops (FBSPLIT2: earcut 1598 ms + loops
+ * ~512 ms of FBNxT 2110 ms, 6054 calls). The kernel runs the C earcut port
+ * and writes Qx.UI (uint32 triples, base n) and _b.Mb (float pairs, base L)
+ * directly; the wrapper pre-grows via the bucket's own resize and owns the
+ * `0<(e=3*(Qx.length-r))&&(uploaded=!1),e` tail. FillArray stride is 2
+ * floats (Rb=8), TriangleIndexArrayUint 3 uint32 (Rb=12) - NOT the line
+ * bucket's 7-float layout. */
+static var_t* native_ewebFillNx(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    var_t* bucket = js_arg(env, 0);
+    var_t* path   = js_arg(env, 1);
+    var_t* holes  = js_arg(env, 2);
+    const int kdbg = getenv("MARIO_FBKDBG") != NULL;
+    if(bucket == NULL || path == NULL || !path->is_array) { if(kdbg) fprintf(stderr, "[fbk] SHAPE\n"); return NULL; }
+    uint32_t a = var_array_size(path);
+    if(a < 6 || (a & 1) != 0) { if(kdbg) fprintf(stderr, "[fbk] LEN a=%u\n", a); return NULL; }
+    var_t* b = var_find_own_member_var(bucket, "_b");
+    var_t* q = var_find_own_member_var(bucket, "Qx");
+    if(b == NULL || q == NULL) { if(kdbg) fprintf(stderr, "[fbk] BQ\n"); return NULL; }
+    int64_t L  = var_get_int64(var_find_own_member_var(b, "length"));
+    int64_t yM = var_get_int64(var_find_own_member_var(b, "yM"));
+    int64_t M  = var_get_int64(var_find_own_member_var(q, "length"));
+    int64_t yq = var_get_int64(var_find_own_member_var(q, "yM"));
+    uint32_t ml = 0, ul = 0;
+    float*    mb = (float*)(void*)sdf_ta_raw(var_find_own_member_var(b, "Mb"), &ml);
+    uint32_t* ui = (uint32_t*)(void*)sdf_ta_raw(var_find_own_member_var(q, "UI"), &ul);
+    if(mb == NULL || ui == NULL || L < 0 || M < 0) { if(kdbg) fprintf(stderr, "[fbk] BUF\n"); return NULL; }
+    if((uint64_t)L * 8u > ml || (uint64_t)M * 12u > ul) { if(kdbg) fprintf(stderr, "[fbk] VIEW\n"); return NULL; }
+    uint32_t np = a / 2;
+    /* earcut emits <= np-2 triangles per ring (holes only add); the wrapper
+     * pre-grows to these exact bounds, refuse instead of growing here. */
+    uint64_t vneed = np;
+    uint64_t ineed = (uint64_t)np * 3u;
+    if((uint64_t)L + vneed > (uint64_t)yM || (uint64_t)M + ineed > (uint64_t)yq) {
+        if(kdbg) fprintf(stderr, "[fbk] CAP L=%lld vneed=%llu yM=%lld M=%lld ineed=%llu yq=%lld\n",
+            (long long)L, (unsigned long long)vneed, (long long)yM,
+            (long long)M, (unsigned long long)ineed, (long long)yq);
+        return NULL;
+    }
+    uint32_t hn = 0;
+    uint32_t* hi = NULL;
+    if(holes != NULL && holes->type != V_UNDEF && holes->type != V_NULL) {
+        if(!holes->is_array) { if(kdbg) fprintf(stderr, "[fbk] HSHAPE\n"); return NULL; }
+        hn = var_array_size(holes);
+        if(hn > 0) {
+            hi = (uint32_t*)mario_malloc(sizeof(uint32_t) * hn);
+            if(hi == NULL) return NULL;
+            for(uint32_t i = 0; i < hn; i++) {
+                var_t* el = var_array_get_var(holes, (int32_t)i);
+                if(el == NULL || !var_is_number(el)) { if(kdbg) fprintf(stderr, "[fbk] HEL\n"); mario_free(hi); return NULL; }
+                double v = var_get_float64(el);
+                if(!isfinite(v) || v < 0.0 || v >= (double)a || v != (double)(uint32_t)v || ((uint32_t)v & 1) != 0) {
+                    if(kdbg) fprintf(stderr, "[fbk] HVAL\n"); mario_free(hi); return NULL;
+                }
+                hi[i] = (uint32_t)v;
+            }
+        }
+    }
+    double* pts = (double*)mario_malloc(sizeof(double) * a);
+    if(pts == NULL) { if(hi) mario_free(hi); return NULL; }
+    for(uint32_t i = 0; i < a; i++) {
+        var_t* el = var_array_get_var(path, (int32_t)i);
+        if(el == NULL || !var_is_number(el)) { if(kdbg) fprintf(stderr, "[fbk] EL i=%u\n", i); mario_free(pts); if(hi) mario_free(hi); return NULL; }
+        double v = var_get_float64(el);
+        if(!isfinite(v)) { if(kdbg) fprintf(stderr, "[fbk] NAN i=%u\n", i); mario_free(pts); if(hi) mario_free(hi); return NULL; }
+        pts[i] = v;
+    }
+    uint32_t ni = 0;
+    uint32_t* ix = ec_earcut(pts, a, hi, hn, 2, &ni);
+    if(hi) mario_free(hi);
+    if(ix == NULL) { if(kdbg) fprintf(stderr, "[fbk] ECREFUSE a=%u hn=%u\n", a, hn); mario_free(pts); return NULL; }
+    /* Same gc_defer / result-first / direct-write protocol as __ewebLB.
+     * The JS Nx appends EVERY input coord (_b.kb loop over t.length) and
+     * earcut's raw indices + base n - fbgate6's L=31/25 was just `this`
+     * carrying 6 earlier verts while __ref starts empty, NOT filtering. */
+    vm->gc.gc_defer++;
+    var_t* ret = var_new_int(vm, (int)ni);
+    vm->gc.gc_defer--;
+    if(ret != NULL && ni <= ineed && (uint64_t)L + np <= (uint64_t)yM) {
+        for(uint32_t k = 0; k < ni; k++) ui[(size_t)M * 3 + k] = ix[k] + (uint32_t)L;
+        for(uint32_t k = 0; k < a; k++) mb[(size_t)L * 2 + k] = (float)pts[k];
+        var_set_int64(var_find_own_member_var(b, "length"), L + np);
+        var_set_int64(var_find_own_member_var(q, "length"), M + ni / 3);
+    } else {
+        if(kdbg) fprintf(stderr, "[fbk] WRITE ni=%u\n", ni);
+        ret = NULL;
+    }
+    mario_free(ix);
+    mario_free(pts);
+    return ret;
+}
+
+/* ------------------------------------------------------------------ */
+/* __ewebHTX: batched tile-inner -> projected-local coord transform.  */
+/* HTSPLIT: HT's 1.8 s is HTP (polygon rings) + HTR (road lines), both */
+/* running the SAME per-vertex chain in the interpreter:              */
+/*   delta-accumulate -> tileInnerCoord2LngLat (getTileSWCoord /      */
+/*   lnglat2WGSCoord2 / degree2Coord / coord2Degree / <<shift) ->     */
+/*   SphericalMercator.project -> (zoom>=LocalZoom ? -= lcs.center).  */
+/* The kernel runs the whole flat ring/line in one call with the      */
+/* bundle's exact operation order; FP_CONTRACT OFF because an FMA in  */
+/* the mercator log/tan chain or the *2147483648/180 scale would flip */
+/* last-ulp bytes vs the VM (ec_stress / FB precedent). Object        */
+/* construction stays in JS - only the math loop is cut.              */
+/* __ewebHTX(ctx, res, coords, out) -> coords.length on success, NULL */
+/* to refuse (shape / non-number / capacity); out must be a JS array  */
+/* pre-resized to coords.length by the wrapper.                       */
+#pragma STDC FP_CONTRACT OFF
+static var_t* native_ewebHTX(vm_t* vm, var_t* env, void* data) {
+    (void)data;
+    var_t* ctx = js_arg(env, 0);
+    var_t* resv = js_arg(env, 1);
+    var_t* src = js_arg(env, 2);
+    var_t* out = js_arg(env, 3);
+    const int kdbg = getenv("MARIO_HTXDBG") != NULL;
+    if(ctx == NULL || src == NULL || out == NULL || !src->is_array || !out->is_array ||
+       resv == NULL || !var_is_number(resv)) { if(kdbg) fprintf(stderr, "[htx] SHAPE\n"); return NULL; }
+    uint32_t n = var_array_size(src);
+    if(n < 2 || (n & 1) != 0 || var_array_size(out) < n) { if(kdbg) fprintf(stderr, "[htx] LEN n=%u\n", n); return NULL; }
+    var_t* tc = var_find_own_member_var(ctx, "tileCoord");
+    var_t* zv = var_find_own_member_var(ctx, "zoom");
+    var_t* zs = var_find_own_member_var(ctx, "zS");
+    if(tc == NULL || zv == NULL || zs == NULL || !var_is_number(zv)) { if(kdbg) fprintf(stderr, "[htx] CTX\n"); return NULL; }
+    var_t* xv = var_find_own_member_var(tc, "x");
+    var_t* yv = var_find_own_member_var(tc, "y");
+    var_t* zzv = var_find_own_member_var(tc, "z");
+    var_t* cen = var_find_own_member_var(zs, "center");
+    if(xv == NULL || yv == NULL || zzv == NULL || cen == NULL || !cen->is_array ||
+       var_array_size(cen) < 2 || !var_is_number(xv) || !var_is_number(yv) || !var_is_number(zzv)) {
+        if(kdbg) fprintf(stderr, "[htx] CTX2\n"); return NULL;
+    }
+    double tx = var_get_float64(xv), ty = var_get_float64(yv), tz = var_get_float64(zzv);
+    double zoom = var_get_float64(zv), res = var_get_float64(resv);
+    var_t* c0 = var_array_get_var(cen, 0);
+    var_t* c1 = var_array_get_var(cen, 1);
+    if(c0 == NULL || c1 == NULL || !var_is_number(c0) || !var_is_number(c1)) { if(kdbg) fprintf(stderr, "[htx] CEN\n"); return NULL; }
+    double cx = var_get_float64(c0), cy = var_get_float64(c1);
+    if(!isfinite(tx) || !isfinite(ty) || !isfinite(tz) || !isfinite(zoom) || !isfinite(res) ||
+       !isfinite(cx) || !isfinite(cy)) { if(kdbg) fprintf(stderr, "[htx] NAN\n"); return NULL; }
+    /* getCoordShift + JS << semantics: shift count masked to 5 bits; a
+     * negative count would be a bundle shape we do not model - refuse. */
+    int32_t shift = (int32_t)(33.0 - res - tz);
+    if(shift < 0 || shift > 31) { if(kdbg) fprintf(stderr, "[htx] SHIFT %d\n", shift); return NULL; }
+    /* lnglat2WGSCoord2(z + res) - cache key is the SUM, value identical. */
+    double rr = 33.0 - (zoom + res);
+    double pw = ldexp(1.0, -(int)rr);
+    if(!isfinite(pw)) { if(kdbg) fprintf(stderr, "[htx] PW\n"); return NULL; }
+    double ex = 180.0 * 2147483648.0 / 180.0 * pw;
+    double ey = 90.0 * 2147483648.0 / 180.0 * pw;
+    ex = 0.0 < ex ? floor(0.5 + ex) : floor(ex - 0.5);
+    ey = 0.0 < ey ? floor(0.5 + ey) : floor(ey - 0.5);
+    double ww = 2.0 * ex, wh = 2.0 * ey;
+    /* getTileSWCoord: n = 1 << t.z as a DOUBLE (2^z), division order kept. */
+    double tn = ldexp(1.0, (int)tz);
+    double swx = -ww / 2.0 + tx * ww / tn;
+    double swy = wh / 2.0 - (ty + 1.0) * wh / tn;
+    double bx = 0.0, by = 0.0;
+    int sub = 13.0 <= zoom; /* LocalZoom=13 */
+    vm->gc.gc_defer++;
+    var_t* ret = var_new_int(vm, (int)n);
+    for(uint32_t k = 0; k < n; k += 2) {
+        var_t* va = var_array_get_var(src, (int32_t)k);
+        var_t* vb = var_array_get_var(src, (int32_t)(k + 1));
+        if(va == NULL || vb == NULL || !var_is_number(va) || !var_is_number(vb)) { ret = NULL; break; }
+        double vx = var_get_float64(va), vy = var_get_float64(vb);
+        if(!isfinite(vx) || !isfinite(vy)) { ret = NULL; break; }
+        if(k != 0) { vx += bx; vy += by; }
+        bx = vx; by = vy;
+        /* tileInnerCoord2LngLat: JS << truncates to int32 FIRST (the shift
+         * operand can exceed 2^31); the wrap guard is kept verbatim. */
+        int32_t ax = (int32_t)(vx + swx), ay = (int32_t)(vy + swy);
+        int32_t sx = (int32_t)((uint32_t)ax << shift);
+        int32_t sy = (int32_t)((uint32_t)ay << shift);
+        if(0 < ax && sx < 0) sx = (int32_t)(2147483648.0 - 1.0);
+        double lng = (double)sx * 180.0 / 2147483648.0;
+        double lat = (double)sy * 180.0 / 2147483648.0;
+        /* SphericalMercator.project, bundle op order: clamp lat, rad both,
+         * log(tan(pi/4 + latRad/2)), then *6378137 each. */
+        double cl = lat < -85.0511287798 ? -85.0511287798 : (lat > 85.0511287798 ? 85.0511287798 : lat);
+        double lx = lng * (M_PI / 180.0);
+        double ly = cl * (M_PI / 180.0);
+        double my = log(tan(M_PI / 4.0 + ly / 2.0));
+        double px = lx * 6378137.0;
+        double py = my * 6378137.0;
+        if(sub) { px -= cx; py -= cy; }
+        if(ret != NULL) {
+            var_t* nx = var_new_float64(vm, px);
+            var_t* ny = var_new_float64(vm, py);
+            if(nx == NULL || ny == NULL) { ret = NULL; break; }
+            var_array_set(out, (int32_t)k, nx);
+            var_array_set(out, (int32_t)(k + 1), ny);
+        }
+    }
+    vm->gc.gc_defer--;
+    if(ret == NULL && kdbg) fprintf(stderr, "[htx] ELEM n=%u\n", n);
+    return ret;
+}
+#pragma STDC FP_CONTRACT ON
 
 static var_t* native_console_warn(vm_t* vm, var_t* env, void* data)  { (void)vm; (void)data; console_emit("[warn] ", env);  return NULL; }
 static var_t* native_console_error(vm_t* vm, var_t* env, void* data) {
@@ -2753,6 +4153,12 @@ static void xhr_set_response(vm_t* vm, var_t* self, const char* body, int body_l
     var_t* rt = get_obj(self, "responseType");
     if(rt == NULL) rt = get_obj(self, "@@responseType");
     const char* rts = (rt != NULL) ? var_get_str(rt) : NULL;
+    if(getenv("EWEB_WKDBG") != NULL) { /* TEMP: tile leg responseType/body census */
+        var_t* uv = get_obj(self, "@@url");
+        fprintf(stderr, "[wkdbg] setresp rt=%s len=%d url=%.100s\n",
+                rts ? rts : "-", body_len,
+                (uv != NULL && var_get_str(uv) != NULL) ? var_get_str(uv) : "?");
+    }
     if(rts != NULL && strcmp(rts, "arraybuffer") == 0) {
         vm->gc.gc_defer++;
         var_t* ab = web_arraybuffer(vm, (const uint8_t*)(body != NULL ? body : ""),
@@ -4313,6 +5719,14 @@ int js_web_fetch_poll(vm_t* vm) {
                 xhr_fire_completion(vm, self, j->ok);
                 if(vm->propagating_err != NULL) vm_report_uncaught(vm);
                 var_unref(self);
+                /* TEMP EWEB_FETCHDBG: name the drained XHR (the plain-fetch
+                 * SETTLE line below never fires on this branch). */
+                if(FETCHDBG())
+                    fprintf(stderr, "[fetchdbg] %.1f XHR-SETTLE url=%s ok=%d status=%d\n",
+                            fetch_dbg_ms(), j->url ? j->url : "-", (int)j->ok, (int)j->status);
+            } else if(FETCHDBG()) {
+                fprintf(stderr, "[fetchdbg] %.1f XHR-VM-MISMATCH url=%s\n",
+                        fetch_dbg_ms(), j->url ? j->url : "-");
             }
             fetch_job_free(j);
             settled++;
@@ -7291,6 +8705,7 @@ static void worker_remove_listener(vm_t* vm, var_t* worker, const char* key,
  * and is used for main->worker requests. */
 /* TEMP DIAG: one member of a worker reply, name + type + shape. */
 typedef struct { const char* pre; } wk_shape_ctx;
+static void wk_dump_shape(var_t* msg, const char* pre);
 static void wk_reply_shape_each(const char* key, void* value, void* user_data) {
     wk_shape_ctx* sc = (wk_shape_ctx*)user_data;
     const char* pre = (sc != NULL && sc->pre != NULL) ? sc->pre : "";
@@ -7306,6 +8721,13 @@ static void wk_reply_shape_each(const char* key, void* value, void* user_data) {
     else if(v->type == V_STRING && var_get_str(v) != NULL)
         snprintf(extra, sizeof(extra), " str=%.40s", var_get_str(v));
     fprintf(stderr, "[wkdbg]   %s.%s type=%d%s\n", pre, key ? key : "?", (int)v->type, extra);
+    /* TEMP: one level deeper into reply payloads so decoded tile geometry
+     * (typed arrays / buckets) can be told from empty acks. */
+    if(key != NULL && strcmp(key, "data") == 0 && v->children.buckets != NULL) {
+        char sub[64];
+        snprintf(sub, sizeof(sub), "%s.data", pre);
+        wk_dump_shape(v, sub);
+    }
 }
 static void wk_dump_shape(var_t* msg, const char* pre) {
     if(msg == NULL || msg->children.buckets == NULL) return;
@@ -7318,6 +8740,12 @@ static void worker_dispatch(vm_t* vm, var_t* worker, var_t* msg, bool to_worker)
     var_t* ev = var_new_obj_no_proto(vm, NULL, NULL);
     if(ev == NULL) return;
     vm->gc.gc_defer++;
+    /* Engine-scheduled worker compute (amap's pbf tile decode: sortByZIndex /
+     * handlerTileBuilding) runs synchronously here and freezes the GL work
+     * sequence for seconds - the same signature as baidu's rAF busy-wait, but
+     * legitimate work that must not be spin-cut. Mark the dispatch so the
+     * embedder watchdog exempts it (see EWebJs.cc spin cut). */
+    vm->worker_task_depth++;
     var_add(ev, "data", (msg != NULL) ? var_ref(msg) : var_new_null(vm));
     var_t* cargs = var_new_array(vm);
     var_array_add(cargs, ev);
@@ -7353,18 +8781,21 @@ static void worker_dispatch(vm_t* vm, var_t* worker, var_t* msg, bool to_worker)
         var_t* ac = get_obj(msg, "action");
         var_t* tk = get_obj(msg, "tileKey");
         var_t* rid = get_obj(msg, "id");
-        fprintf(stderr, "[wkdbg] reply type=%d members=%u error=%.80s action=%.40s tileKey=%.60s id=%.40s\n",
+        fprintf(stderr, "[wkdbg] reply type=%d members=%u error=%.80s ert=%d erm=%u action=%.40s tileKey=%.60s id=%.40s\n",
                 (int)msg->type,
                 (msg->children.buckets != NULL)
                     ? (unsigned)hash_map_size(&msg->children) : 0u,
                 (er != NULL && var_get_str(er)) ? var_get_str(er) : "-",
+                (er != NULL) ? (int)er->type : -1,
+                (er != NULL && er->children.buckets != NULL)
+                    ? (unsigned)hash_map_size(&er->children) : 0u,
                 (ac != NULL && var_get_str(ac)) ? var_get_str(ac) : "-",
                 (tk != NULL && var_get_str(tk)) ? var_get_str(tk) : "-",
                 (rid != NULL && var_get_str(rid)) ? var_get_str(rid) : "-");
         /* TEMP DIAG: member-name/shape dump of the first replies, to tell
          * real tile geometry from empty acks. Remove with the other probes. */
         static int s_wkshape = 0;
-        if(s_wkshape < 16) {
+        if(s_wkshape < 200) {
             s_wkshape++;
             wk_dump_shape(msg, "rep");
             if(er != NULL && er->children.buckets != NULL) {
@@ -7425,6 +8856,7 @@ static void worker_dispatch(vm_t* vm, var_t* worker, var_t* msg, bool to_worker)
         }
     }
     var_unref(cargs);
+    vm->worker_task_depth--;
     vm->gc.gc_defer--;
 }
 
@@ -7560,7 +8992,20 @@ static void worker_boot(vm_t* vm, var_t* self) {
     mstr_free(w);
     extern void js_compile_set_quiet(bool quiet);
     js_compile_set_quiet(true);
+    /* Register the body's pc range in the shared bc stream: the worker's
+     * async decode continuations run outside worker_dispatch (promise-
+     * polyfill MessageChannel flush), so the spin-cut watchdog identifies
+     * worker compute by pc range as well (see EWebJs.cc). */
+    uint32_t wbc_lo = vm->bc.cindex;
     bool ok = vm_load_run_native(vm, code->cstr);
+    if(ok && vm->bc.cindex > wbc_lo && vm->worker_bc_num < 8) {
+        vm->worker_bc_lo[vm->worker_bc_num] = wbc_lo;
+        vm->worker_bc_hi[vm->worker_bc_num] = vm->bc.cindex;
+        vm->worker_bc_num++;
+        if(getenv("EWEB_WKDBG") != NULL)
+            fprintf(stderr, "[wkdbg] worker bc range [%u,%u)\n",
+                    (unsigned)wbc_lo, (unsigned)vm->bc.cindex);
+    }
     js_compile_set_quiet(false);
     mstr_free(code);
     if(!ok) return;
@@ -8320,6 +9765,16 @@ bool js_register_web_natives(vm_t* vm, const js_web_callbacks_t* cb) {
     vm_reg_static(vm, NULL, "btoa(v)",                  native_btoa,               bridge);
     if(getenv("MARIO_NOQMT") == NULL)
         vm_reg_static(vm, NULL, "queueMicrotask(f)",        native_queueMicrotask,     bridge);
+    vm_reg_static(vm, NULL, "__ewebCompute(ms)",        native_ewebCompute,        bridge);
+    vm_reg_static(vm, NULL, "__ewebSDF(w,h,rgba,tu,au,radius,mu,out)", native_ewebSDF, bridge);
+    vm_reg_static(vm, NULL, "__ewebInflate(src)",       native_ewebInflate,        bridge);
+    vm_reg_static(vm, NULL, "__ewebEq(a,b)",            native_ewebEq,             bridge);
+    vm_reg_static(vm, NULL, "__ewebEqOff(a,ao,b,bo,n)", native_ewebEqOff,          bridge);
+    vm_reg_static(vm, NULL, "__ewebDiffOff(a,ao,b,bo,n)", native_ewebDiffOff,      bridge);
+    vm_reg_static(vm, NULL, "__ewebEqIdx(a,ao,b,bo,n,d)", native_ewebEqIdx,        bridge);
+    vm_reg_static(vm, NULL, "__ewebLB(bucket,path,x,cap,join)", native_ewebLB,     bridge);
+    vm_reg_static(vm, NULL, "__ewebFillNx(bucket,coords,holes)", native_ewebFillNx, bridge);
+    vm_reg_static(vm, NULL, "__ewebHTX(ctx,res,coords,out)", native_ewebHTX, bridge);
     vm_reg_static(vm, NULL, "setImmediate(fn)",         native_setImmediate,       bridge);
     vm_reg_static(vm, NULL, "clearImmediate(id)",       native_clearImmediate,     bridge);
     vm_reg_static(vm, NULL, "getComputedStyle(e, p)",   native_getComputedStyle,   bridge);

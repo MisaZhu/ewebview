@@ -974,11 +974,18 @@ int litehtml::html_tag::render_flex( int x, int y, int max_width, bool second_pa
 
 		int n = (int)kids.size();
 		std::vector<int> cw(n, 0), chh(n, 0), mtv(n, 0), mbv(n, 0), wv(n, -1);
+		std::vector<bool> aml(n, false), amr(n, false);
 		int total = 0;
 		for(int i = 0; i < n; i++)
 		{
 			mtv[i] = kids[i]->margin_top();
 			mbv[i] = kids[i]->margin_bottom();
+			if(kids[i]->is_html_tag())
+			{
+				html_tag* kt = static_cast<html_tag*>(kids[i]);
+				aml[i] = kt->m_css_margins.left.is_predefined();
+				amr[i] = kt->m_css_margins.right.is_predefined();
+			}
 			int w;
 			if(ai_stretch)
 			{
@@ -1025,6 +1032,12 @@ int litehtml::html_tag::render_flex( int x, int y, int max_width, bool second_pa
 				+ kids[i]->border_left() + kids[i]->border_right()
 				+ kids[i]->margin_left() + kids[i]->margin_right();
 			if(cw[i] > avail) cw[i] = avail;
+			if(getenv("EWEB_COLDBG"))
+				fprintf(stderr, "[coldbg] cont=%s kid=%s cw=%d chh=%d ml=%d mr=%d posw=%d posx=%d\n",
+					get_attr(_t("class"), 0) ? get_attr(_t("class"), 0) : "-",
+					kids[i]->get_attr(_t("class"), 0) ? kids[i]->get_attr(_t("class"), 0) : kids[i]->get_tagName(),
+					cw[i], chh[i], kids[i]->margin_left(), kids[i]->margin_right(),
+					kids[i]->get_position().width, kids[i]->get_position().x);
 			total += chh[i];
 			if(i + 1 < n) total += row_gap;
 		}
@@ -1077,6 +1090,158 @@ int litehtml::html_tag::render_flex( int x, int y, int max_width, bool second_pa
 			if(mh > cont_h) cont_h = mh;
 		}
 
+		/* Main-axis flexing (css-flexbox §9.7): grow/shrink the items' outer
+		 * heights into the container's block size. Without it a height:100%
+		 * column (EwokOS term.html: body > .desktop > .window > .winbody, all
+		 * flex:1) packs every item at content height and the window never
+		 * fills the viewport. */
+		std::vector<int> mbase(n, 0), mforce(n, -1);
+		std::vector<float> mgrow(n, 0.0f), mshrink(n, 1.0f);
+		{
+			int sum_base = 0;
+			for(int i = 0; i < n; i++)
+			{
+				mbase[i] = chh[i];
+				if(!kids[i]->is_html_tag()) { sum_base += mbase[i]; continue; }
+				const tchar_t* sh = kids[i]->get_style_property(_t("flex"), false, 0);
+				bool basis_set = false, basis_auto = true;
+				if(sh && *sh)
+				{
+					tstring ssh = sh;
+					std::vector<tstring> tok;
+					for(size_t p = 0; p < ssh.length();)
+					{
+						while(p < ssh.length() && (ssh[p] == _t(' ') || ssh[p] == _t('\t'))) p++;
+						size_t q = p;
+						while(q < ssh.length() && ssh[q] != _t(' ') && ssh[q] != _t('\t')) q++;
+						if(q > p) tok.push_back(ssh.substr(p, q - p));
+						p = q;
+					}
+					if(!tok.empty() && !t_strcasecmp(tok[0].c_str(), _t("none")))
+					{
+						mgrow[i] = 0; mshrink[i] = 0;
+					}
+					else if(!tok.empty() && !t_strcasecmp(tok[0].c_str(), _t("auto")))
+					{
+						mgrow[i] = 1; mshrink[i] = 1;
+					}
+					else
+					{
+						if(tok.size() >= 1) mgrow[i] = (float)atof(tok[0].c_str());
+						if(tok.size() >= 2) mshrink[i] = (float)atof(tok[1].c_str());
+						basis_auto = (tok.size() >= 3);
+						if(tok.size() >= 3)
+						{
+							css_length bl;
+							bl.fromString(tok[2].c_str());
+							if(!bl.is_predefined())
+							{
+								mbase[i] = (bl.units() == css_units_percentage
+									? bl.calc_percent(cont_h)
+									: get_document()->cvt_units(bl, kids[i]->get_font_size(), 0))
+									+ mtv[i] + mbv[i];
+								basis_set = true;
+								basis_auto = false;
+							}
+						}
+						if(!basis_set && !basis_auto)
+						{
+							/* flex:1 == 1 1 0%: omitted basis is zero, not auto */
+							mbase[i] = mtv[i] + mbv[i];
+							basis_set = true;
+						}
+					}
+				}
+				const tchar_t* v = kids[i]->get_style_property(_t("flex-grow"), false, 0);
+				if(v) mgrow[i] = (float)atof(v);
+				v = kids[i]->get_style_property(_t("flex-shrink"), false, 0);
+				if(v) mshrink[i] = (float)atof(v);
+				v = kids[i]->get_style_property(_t("flex-basis"), false, 0);
+				if(v && !flex_flag(v, "auto", "content"))
+				{
+					css_length bl;
+					bl.fromString(v);
+					if(!bl.is_predefined())
+					{
+						mbase[i] = (bl.units() == css_units_percentage
+							? bl.calc_percent(cont_h)
+							: get_document()->cvt_units(bl, kids[i]->get_font_size(), 0))
+							+ mtv[i] + mbv[i];
+					}
+				}
+				sum_base += mbase[i];
+			}
+			int gaps = (n > 0 ? (n - 1) * row_gap : 0);
+			int free = cont_h - sum_base - gaps;
+			auto outer_max = [&](int i) -> int {
+				html_tag* kt = static_cast<html_tag*>(kids[i]);
+				int mx = kt->content_box_max_height();
+				if(mx < 0) return -1;
+				int padb = kt->padding_top() + kt->padding_bottom() + kt->border_top() + kt->border_bottom();
+				return mx + mtv[i] + mbv[i] + (kt->get_box_sizing() == box_sizing_border_box ? 0 : padb);
+			};
+			auto outer_min = [&](int i) -> int {
+				html_tag* kt = static_cast<html_tag*>(kids[i]);
+				int padb = kt->padding_top() + kt->padding_bottom() + kt->border_top() + kt->border_bottom();
+				bool bb = kt->get_box_sizing() == box_sizing_border_box;
+				if(!kt->m_css_min_height.is_predefined() && kt->m_css_min_height.units() != css_units_none)
+				{
+					int mn = kt->m_css_min_height.units() == css_units_percentage
+						? kt->m_css_min_height.calc_percent(cont_h)
+						: get_document()->cvt_units(kt->m_css_min_height, kt->get_font_size(), 0);
+					if(mn < 0) mn = 0;
+					return mn + mtv[i] + mbv[i] + (bb ? 0 : padb);
+				}
+				/* §4.5 automatic minimum: content floor unless the item scrolls */
+				if(kt->get_overflow() != overflow_visible) return mtv[i] + mbv[i];
+				return chh[i];
+			};
+			std::vector<bool> frozen(n, false);
+			for(int pass = 0; pass < n + 1 && free != 0; pass++)
+			{
+				float tw = 0;
+				for(int i = 0; i < n; i++)
+					if(!frozen[i]) tw += (free > 0 ? mgrow[i] : mshrink[i] * (float)mbase[i]);
+				if(tw <= 0) break;
+				bool clamped = false;
+				int spent = 0;
+				for(int i = 0; i < n; i++)
+				{
+					if(frozen[i]) continue;
+					float w = (free > 0 ? mgrow[i] : mshrink[i] * (float)mbase[i]);
+					if(w <= 0) { frozen[i] = true; continue; }
+					int nh = mbase[i] + (int)((float)free * w / tw);
+					if(free > 0)
+					{
+						int mx = outer_max(i);
+						if(mx >= 0 && nh > mx) { nh = mx; frozen[i] = true; clamped = true; }
+					}
+					else
+					{
+						int mn = outer_min(i);
+						if(nh < mn) { nh = mn; frozen[i] = true; clamped = true; }
+					}
+					spent += nh - mbase[i];
+					mbase[i] = nh;
+				}
+				free -= spent;
+				if(!clamped) break;
+			}
+			for(int i = 0; i < n; i++)
+			{
+				if(mbase[i] == chh[i] || !kids[i]->is_html_tag()) continue;
+				html_tag* kt = static_cast<html_tag*>(kids[i]);
+				int fh = mbase[i] - mtv[i] - mbv[i];
+				if(kt->get_box_sizing() != box_sizing_border_box)
+					fh -= kt->padding_top() + kt->padding_bottom() + kt->border_top() + kt->border_bottom();
+				if(fh < 0) fh = 0;
+				mforce[i] = fh;
+			}
+			/* flexed heights are the packed main sizes now */
+			total = gaps;
+			for(int i = 0; i < n; i++) total += mbase[i];
+		}
+
 		/* main-axis (vertical) packing of leftover space */
 		int lead = 0, jgap = 0;
 		int free = cont_h - total;
@@ -1099,7 +1264,19 @@ int litehtml::html_tag::render_flex( int x, int y, int max_width, bool second_pa
 			 * can only reposition within avail, never re-fit the item. */
 			const tchar_t* as = kids[i]->get_style_property(_t("align-self"), false, _t("auto"));
 			const tchar_t* eff_ai = (as && !flex_flag(as, "auto")) ? as : col_ai;
-			if(!flex_flag(eff_ai, "stretch", "normal"))
+			if(aml[i] || amr[i])
+			{
+				/* css-flexbox §8.1: auto margins on the cross axis absorb the
+				 * leftover space before align-items (margin:0 auto centres a
+				 * max-width-clamped column item, EwokOS term.html .desktop).
+				 * Placement offset only: feeding used margins back into the
+				 * measurement pass would ratchet the centering on relayout. */
+				int freec = avail - cw[i];
+				if(freec < 0) freec = 0;
+				if(aml[i] && amr[i]) ix = freec / 2;
+				else if(aml[i]) ix = freec;
+			}
+			else if(!flex_flag(eff_ai, "stretch", "normal"))
 			{
 				if(flex_flag(eff_ai, "center")) ix = (avail - cw[i]) / 2;
 				else if(flex_flag(eff_ai, "flex-end", "end")) ix = avail - cw[i];
@@ -1118,7 +1295,25 @@ int litehtml::html_tag::render_flex( int x, int y, int max_width, bool second_pa
 			{
 				s_colshift_off = (getenv("EWEB_COLSHIFT_OFF") != NULL) ? 1 : 0;
 			}
-			if (!s_colshift_off && wv[i] == cw[i])
+			if(mforce[i] >= 0)
+			{
+				if(getenv("EWEB_COLDBG"))
+					fprintf(stderr, "[coldbg] place-force kid=%s ix=%d yy=%d fh=%d\n",
+						kids[i]->get_attr(_t("class"), 0) ? kids[i]->get_attr(_t("class"), 0) : kids[i]->get_tagName(),
+						ix, yy, mforce[i]);
+				/* Grown/shrunk main size: park a definite content height for
+				 * the placement render (same trick as the row stretch pass) so
+				 * nested flex:1 chains and percentage heights resolve against
+				 * the flexed box, then restore the author value. */
+				html_tag* iht = static_cast<html_tag*>(kids[i]);
+				css_length shv = iht->m_css_height;
+				css_length fv; fv = (float)mforce[i];
+				iht->m_css_height = fv;
+				kids[i]->render(ix, yy, cw[i], second_pass);
+				iht->m_css_height = shv;
+				chh[i] = mbase[i];
+			}
+			else if (!s_colshift_off && wv[i] == cw[i])
 			{
 				html_tag* iht = static_cast<html_tag*>(kids[i]);
 				iht->m_pos.x += ix;

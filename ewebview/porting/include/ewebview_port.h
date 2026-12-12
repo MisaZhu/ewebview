@@ -120,6 +120,13 @@ typedef struct eweb_gfx {
 
     /* ---- rectangles / lines (color 0xAARRGGBB) ---- */
     void (*fill_rect)(void* ud, eweb_surface_t* s, int x, int y, int w, int h, uint32_t color);
+    /* Write fully transparent pixels over the rect, REPLACING whatever is there
+     * instead of blending. This is the only way to implement
+     * CanvasRenderingContext2D.clearRect(): fill_rect src-over blends, and
+     * blending a zero-alpha word leaves the destination untouched, so a clear
+     * routed through fill_rect is a silent no-op. NULL makes the caller fall
+     * back to a per-pixel set_pixel loop (correct, but no clip support). */
+    void (*clear_rect)(void* ud, eweb_surface_t* s, int x, int y, int w, int h);
     void (*rect)(void* ud, eweb_surface_t* s, int x, int y, int w, int h, uint32_t color);
     void (*line)(void* ud, eweb_surface_t* s, int x0, int y0, int x1, int y1, uint32_t color);
     void (*wline)(void* ud, eweb_surface_t* s, int x0, int y0, int x1, int y1, int w, uint32_t color);
@@ -250,6 +257,10 @@ typedef struct eweb_http_response {
     const eweb_http_header_t* headers;  /* response headers, or NULL */
     int  header_count;
     void* native;                /* port-private (e.g. the client response obj) */
+    /* Transport/TLS failure reason (borrowed; valid until free_response),
+     * or NULL. Lets the core tell a certificate warning apart from a plain
+     * connect failure when it paints the load-error interstitial. */
+    const char* error_msg;
 } eweb_http_response_t;
 
 typedef struct eweb_net_api {
@@ -282,6 +293,12 @@ typedef struct eweb_net_api {
      * "res://") to a real filesystem path, written into `buf` (<= bufsize).
      * Returns buf, or NULL when the scheme is unknown/unsupported. OPTIONAL. */
     const char* (*resolve_resource)(void* ud, const char* res, char* buf, int bufsize);
+
+    /* Remember a per-host certificate exception (user clicked "continue
+     * anyway" on the load-error interstitial): later https requests to that
+     * host skip trust-anchor verification. OPTIONAL: ports without TLS
+     * leave it NULL and the core hides the proceed button. */
+    void (*set_insecure)(void* ud, const char* host, int on);
 } eweb_net_api_t;
 
 /* ------------------------------------------------------------------ */

@@ -355,7 +355,9 @@ void litehtml::el_svg::collect_shape(const element::ptr& el)
 			parse_svg_path(d, subs);
 			for(size_t i = 0; i < subs.size(); i++)
 			{
-				if(subs[i].size() >= 6)	/* at least 3 points */
+				/* Two-point subpaths (M8 6h13) are stroke-only lines: keep
+				 * them, the fill run below skips n < 3 itself. */
+				if(subs[i].size() >= 4)
 				{
 					svg_subpath sp;
 					sp.pts = subs[i];
@@ -497,16 +499,26 @@ void litehtml::el_svg::resolve_subpath_colors()
 		const tchar_t* stroke = svg_paint_value(sp.shape, _t("stroke"));
 		if(stroke && t_strcasecmp(stroke, _t("none")) && cont)
 		{
-			web_color c = web_color::from_string(stroke, cont);
-			if(c.alpha != 0 || c.red != 0 || c.green != 0 || c.blue != 0)
+			const tchar_t* sw = svg_paint_value(sp.shape, _t("stroke-width"));
+			if(sw)
 			{
-				m_subpath_strokes[i] = c;
-				m_subpath_has_stroke[i] = 1;
-				const tchar_t* sw = svg_paint_value(sp.shape, _t("stroke-width"));
-				if(sw)
+				float wv = (float)atof(sw);
+				if(wv > 0) m_subpath_stroke_w[i] = wv;
+			}
+			if(!t_strcasecmp(stroke, _t("currentColor")) || !t_strcasecmp(stroke, _t("inherit")))
+			{
+				/* currentColor: from_string cannot parse the keyword (alpha 0);
+				 * resolve to the inherited text colour at draw time, exactly
+				 * like the fill fallback (has_stroke 3). */
+				m_subpath_has_stroke[i] = 3;
+			}
+			else
+			{
+				web_color c = web_color::from_string(stroke, cont);
+				if(c.alpha != 0 || c.red != 0 || c.green != 0 || c.blue != 0)
 				{
-					float wv = (float)atof(sw);
-					if(wv > 0) m_subpath_stroke_w[i] = wv;
+					m_subpath_strokes[i] = c;
+					m_subpath_has_stroke[i] = 1;
 				}
 			}
 		}
@@ -771,19 +783,36 @@ void litehtml::el_svg::draw(uint_ptr hdc, int x, int y, const position* clip)
 		{
 			continue;
 		}
-		if(srun && !same_stroke(scol, m_subpath_strokes[i]))
+		/* has_stroke 3 = currentColor: inherit the svg's text colour. */
+		web_color ic = m_subpath_has_stroke[i] == 3 ? cc : m_subpath_strokes[i];
+		if(srun && !same_stroke(scol, ic))
 		{
 			flush_strokes();
 		}
 		if(!srun)
 		{
-			scol = m_subpath_strokes[i];
+			scol = ic;
 			srun = true;
 		}
 		const svg_subpath& sp = m_subpaths[i];
 		float hw = m_subpath_stroke_w[i] * 0.5f;
 		size_t pn = sp.stroke_pts.size() / 2;
 		size_t segs = sp.stroke_closed ? pn : (pn > 0 ? pn - 1 : 0);
+		/* round linecap/linejoin: the width-quads alone leave butt ends and
+		 * notched corners; union a small disc at caps/joins (nonzero fill). */
+		const tchar_t* capv = svg_paint_value(sp.shape, _t("stroke-linecap"));
+		const tchar_t* joinv = svg_paint_value(sp.shape, _t("stroke-linejoin"));
+		bool round_cap = capv && !t_strcasecmp(capv, _t("round"));
+		bool round_join = joinv && !t_strcasecmp(joinv, _t("round"));
+		auto disc = [&](float px, float py)
+		{
+			scounts.push_back(8);
+			for(int q = 0; q < 8; q++)
+			{
+				float a = (float)q * 0.7853981634f;
+				emit(spts, px + hw * cosf(a), py + hw * sinf(a));
+			}
+		};
 		for(size_t k = 0; k < segs; k++)
 		{
 			float x0 = sp.stroke_pts[k * 2], y0 = sp.stroke_pts[k * 2 + 1];
@@ -793,6 +822,8 @@ void litehtml::el_svg::draw(uint_ptr hdc, int x, int y, const position* clip)
 			float len = sqrtf(dxs * dxs + dys * dys);
 			if(len < 1e-4f)
 			{
+				/* degenerate segment (M3.5 6h.01): a round cap dot. */
+				if(round_cap) disc(x0, y0);
 				continue;
 			}
 			float nx = -dys / len * hw, ny = dxs / len * hw;
@@ -801,6 +832,9 @@ void litehtml::el_svg::draw(uint_ptr hdc, int x, int y, const position* clip)
 			emit(spts, x1 + nx, y1 + ny);
 			emit(spts, x1 - nx, y1 - ny);
 			emit(spts, x0 - nx, y0 - ny);
+			if(round_join && (k > 0 || sp.stroke_closed)) disc(x0, y0);
+			if(round_cap && !sp.stroke_closed && k == segs - 1) disc(x1, y1);
+			if(round_cap && !sp.stroke_closed && k == 0) disc(x0, y0);
 		}
 	}
 	flush_strokes();

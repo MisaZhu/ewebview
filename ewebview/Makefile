@@ -34,6 +34,14 @@ SDL2_CFLAGS := $(shell $(SDL2_CONFIG) --cflags)
 CFLAGS   += $(SDL2_CFLAGS)
 CXXFLAGS += $(SDL2_CFLAGS)
 endif
+# macOS-only TLS 1.3 fallback transport (NSURLSession). Host builds only:
+# an EwokOS cross build must not pull Objective-C / Foundation objects into
+# the archive even though the build host itself is Darwin.
+ifneq ($(OS_TYPE),ewokos)
+ifeq ($(shell uname -s),Darwin)
+APPLE_OBJS = $(ARCH)/porting/sdl2/port_sdl2_apple.o
+endif
+endif
 endif
 
 EWEBVIEW_OBJS = \
@@ -47,7 +55,7 @@ EWEBVIEW_OBJS = \
 
 PORT_OBJS = $(ARCH)/porting/$(PORTING)/port_$(PORTING).o
 
-TASK_OBJS = $(EWEBVIEW_OBJS) $(PORT_OBJS)
+TASK_OBJS = $(EWEBVIEW_OBJS) $(PORT_OBJS) $(APPLE_OBJS)
 
 TASK = $(TARGET_DIR)/lib/libewebview.a
 
@@ -67,6 +75,10 @@ $(ARCH)/src/%.o: src/%.cc
 $(PORT_OBJS): $(ARCH)/porting/$(PORTING)/%.o: porting/$(PORTING)/src/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(ARCH)/porting/sdl2/port_sdl2_apple.o: porting/sdl2/src/port_sdl2_apple.m
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fobjc-arc -MMD -MP -c $< -o $@
 
 # Header edits must rebuild the objects that include them (see the note in
 # ../litehtml/Makefile); -MMD -MP writes a .d beside each .o.

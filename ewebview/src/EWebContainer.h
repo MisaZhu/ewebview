@@ -141,6 +141,12 @@ public:
     eweb_surface_t*                    mask_bitmap(const litehtml::background_paint& bg, int* piw, int* pih);
     bool                               paint_image_mask(eweb_surface_t* dst, const litehtml::background_paint& bg,
                                                         uint32_t color, int xf_dx, int xf_dy);
+    /* Solid background-color box paint (mask / transform / rounded / plain),
+     * split out so draw_background can lay the colour down before the
+     * gradient/image branches that return early. */
+    void                               paint_solid_bg(eweb_surface_t* s, const eweb_gfx_t* gfx,
+                                                      const litehtml::background_paint& bg,
+                                                      uint32_t color, int xf_dx, int xf_dy);
     bool                               apply_mask_alpha(eweb_surface_t* rendered, const litehtml::background_paint& bg,
                                                         int log_w, int log_h);
 
@@ -172,7 +178,8 @@ public:
                                                const std::string& pageUrl = std::string(),
                                                bool topLevel = false,
                                                std::string* finalUrl = NULL,
-                                               EWebRequestDestination destination = EWEB_REQUEST_OTHER);
+                                               EWebRequestDestination destination = EWEB_REQUEST_OTHER,
+                                               std::string* errOut = NULL);
     static std::string                 normalizeURL(const eweb_port_t* port,
                                                     const std::string& url,
                                                     const std::string& baseurl);

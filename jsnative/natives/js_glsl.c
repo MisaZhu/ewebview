@@ -1343,10 +1343,13 @@ static glsl_val vzero(int n) {
     v.c[0] = v.c[1] = v.c[2] = v.c[3] = 0.0f;
     return v;
 }
-/* Identity matN (column-major). */
+/* Identity matN (column-major). m[] MUST be fully written: vzero leaves it
+ * untouched (PERF), and a partially filled matrix reads stale stack bytes as
+ * off-diagonal elements (amap label VS mat4(1.0) garbage clip root cause). */
 static glsl_val videntity(int dim) {
     glsl_val v = vzero(dim);
     v.mat = dim;
+    for(int i = 0; i < dim * dim; ++i) v.m[i] = 0.0f;
     for(int i = 0; i < dim; ++i) v.m[i * dim + i] = 1.0f;
     return v;
 }
@@ -1477,6 +1480,17 @@ static int elem_base(run_t* r, const char* bn, glsl_val* out) {
     return 1;
 }
 static int g_elemdbg = -1;   /* EWEB_ELEMDBG=1: trace every element read */
+/* Second index of a nested "base[i][j]" name (amap label VS scaleMat4 reads
+ * mat4 elements this way). Returns -1 when the name has no second index. */
+static int elem_second_ix(const char* name) {
+    const char* lb = strchr(name, '[');
+    if(lb == NULL) return -1;
+    const char* rb = strchr(lb, ']');
+    if(rb == NULL || rb[1] != '[') return -1;
+    const char* rb2 = strchr(rb + 1, ']');
+    if(rb2 == NULL || rb2[1] != 0) return -1;
+    return atoi(rb + 2);
+}
 static glsl_val elem_read(run_t* r, const char* name) {
     char buf[80]; int ix;
     const char* base = elem_split(r, name, buf, sizeof(buf), &ix);
@@ -1489,13 +1503,23 @@ static glsl_val elem_read(run_t* r, const char* name) {
       if(g_elemdbg) fprintf(stderr, "[elem] %s base=%s ok=%d n=%d mat=%d ix=%d\n",
                        name, base, ok, v.n, v.mat, ix); }
     if(!ok) return vzero(4);
-    glsl_val o = vzero(v.mat >= 2 ? v.mat : 1);
+    int jx = elem_second_ix(name);
     if(v.mat >= 2) {
-        if(ix < 0 || ix >= v.mat) return o;
+        if(ix < 0 || ix >= v.mat) return vzero(v.mat);
+        if(jx >= 0) {
+            /* mat[i][j] is the SCALAR at column i, row j - returning the whole
+             * column made scalar contexts read m[i*dim+0] for every j. */
+            if(jx >= v.mat) return vzero(1);
+            glsl_val o = vzero(1);
+            o.c[0] = v.m[ix * v.mat + jx];
+            return o;
+        }
+        glsl_val o = vzero(v.mat);
         for(int k = 0; k < v.mat; ++k) o.c[k] = v.m[ix * v.mat + k];
-    } else {
-        o.c[0] = comp(&v, ix);
+        return o;
     }
+    glsl_val o = vzero(1);
+    o.c[0] = comp(&v, jx >= 0 ? jx : ix);
     return o;
 }
 /* Counterpart of elem_read for stores: read-modify-write component k of the
@@ -1505,6 +1529,35 @@ static void elem_write(run_t* r, const char* name, const glsl_val* v) {
     const char* bn = elem_split(r, name, buf, sizeof(buf), &ix);
     if(bn == NULL) {
         if(r->setv) r->setv(r->ud, name, v);
+        return;
+    }
+    int jx = elem_second_ix(name);
+    if(jx >= 0) {
+        /* Nested "base[i][j] = x": read-modify-write ONE element, keeping the
+         * base's full shape (a mat base must stay a mat, not collapse to the
+         * column vector the single-index path produces). */
+        glsl_val cur;
+        if(!elem_base(r, bn, &cur)) {
+            if(r->setv) r->setv(r->ud, name, v);
+            return;
+        }
+        if(cur.mat >= 2) {
+            if(ix < 0 || ix >= cur.mat || jx >= cur.mat) return;
+            cur.m[ix * cur.mat + jx] = comp(v, 0);
+        } else {
+            if(jx < 0 || jx >= 4) return;
+            if(cur.n < jx + 1) cur.n = jx + 1;
+            cur.c[jx] = comp(v, 0);
+        }
+        local_t* L = find_local(r, bn);
+        if(L) { L->v = cur; return; }
+        if(r->bc_locals != NULL) {
+            for(int i = 0; i < r->bc_nglobals; ++i)
+                if(r->bc_slotname[i] == bn) { r->bc_locals[i] = cur; return; }
+            for(int i = r->bc_lo; i < r->bc_hi; ++i)
+                if(r->bc_slotname[i] == bn) { r->bc_locals[i] = cur; return; }
+        }
+        if(r->setv) r->setv(r->ud, bn, &cur);
         return;
     }
     glsl_val cur;
@@ -1549,6 +1602,7 @@ static void do_ctor(glsl_ex* e, run_t* r, glsl_val* out) {
         int dim = e->mat;
         *out = vzero(dim);
         out->mat = dim;
+        for(int i = 0; i < dim * dim; ++i) out->m[i] = 0.0f;   /* vzero skips m[] */
         if(e->nargs == 0) {
             for(int i = 0; i < dim; ++i) out->m[i * dim + i] = 1.0f;
             return;
@@ -2725,6 +2779,7 @@ static void bc_ctor_vals(int target, int mat, glsl_val* A, int na, glsl_val* out
         int dim = mat;
         *out = vzero(dim);
         out->mat = dim;
+        for(int i = 0; i < dim * dim; ++i) out->m[i] = 0.0f;   /* vzero skips m[] */
         if(na == 0) { for(int i = 0; i < dim; ++i) out->m[i * dim + i] = 1.0f; return; }
         if(na == 1) {
             glsl_val* a = &A[0];

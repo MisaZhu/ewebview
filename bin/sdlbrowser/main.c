@@ -100,10 +100,16 @@ static void browser_crash_handler(int sig, siginfo_t* si, void* uc) {
      * runs exiting 139 with zero handler output). */
     browser_install_crash_handler();
     void* fpc = (void*)0;
+    void* fpl = (void*)0;   /* frame pointer (x29) */
+    void* lrl = (void*)0;   /* link register (x30): caller ret addr of a blr-to-null */
 #if defined(__APPLE__) && defined(__arm64__)
     if(uc != NULL) {
         _STRUCT_MCONTEXT64* mcp = (_STRUCT_MCONTEXT64*)((ucontext_t*)uc)->uc_mcontext;
-        if(mcp != NULL) fpc = (void*)mcp->__ss.__pc;
+        if(mcp != NULL) {
+            fpc = (void*)mcp->__ss.__pc;
+            fpl = (void*)mcp->__ss.__fp;
+            lrl = (void*)mcp->__ss.__lr;
+        }
     }
 #endif
     /* Only SEGV/BUS may be checkpoint-recovered. SIGTRAP/SIGABRT come from
@@ -138,6 +144,33 @@ static void browser_crash_handler(int sig, siginfo_t* si, void* uc) {
     *hp++ = '\n';
     crash_write(hdr, hp);
     backtrace_symbols_fd(frames, n, STDERR_FILENO);
+    /* A jump to a NULL function pointer (pc=0x0) leaves backtrace() unable to
+     * unwind. On ARM64 the link register still holds the return address INTO
+     * the caller (the instruction after the blr that jumped to null), and the
+     * frame-pointer chain is intact. Dump lr + a manual fp-walk so the calling
+     * site is recoverable even when pc is garbage. */
+#if defined(__APPLE__) && defined(__arm64__)
+    {
+        char lb[160]; char* lp = lb;
+        lp = crash_fmt_str(lp, "[crashfp] lr=");
+        lp = crash_fmt_hex(lp, (unsigned long long)(uintptr_t)lrl);
+        lp = crash_fmt_str(lp, " fp=");
+        lp = crash_fmt_hex(lp, (unsigned long long)(uintptr_t)fpl);
+        *lp++ = '\n';
+        crash_write(lb, lp);
+        if(lrl != NULL) backtrace_symbols_fd(&lrl, 1, STDERR_FILENO);
+        void* fp = fpl;
+        for(int k = 0; k < 16 && fp != NULL; ++k) {
+            void** slot = (void**)fp;
+            void* next = slot[0];
+            void* ret  = slot[1];
+            if(ret == NULL) break;
+            backtrace_symbols_fd(&ret, 1, STDERR_FILENO);
+            if(next <= fp) break;   /* chain must ascend the stack */
+            fp = next;
+        }
+    }
+#endif
     _exit(128 + sig);
 }
 static void browser_install_crash_handler(void) {
@@ -1658,6 +1691,15 @@ static void cmd_fifo_exec_line(browser_t* b, char* line)
     if(!strcmp(cmd, "reload")) {
         browser_refresh(b);
         fprintf(stderr, "[cmdfifo] reload\n");
+        return;
+    }
+    if(!strncmp(cmd, "resize ", 7)) {
+        int w = 0, h = 0;
+        if(sscanf(cmd + 7, "%dx%d", &w, &h) == 2 && w >= MIN_W && h >= MIN_H) {
+            if(b->window) SDL_SetWindowSize(b->window, w, h);
+            browser_set_size(b, w, h);
+            fprintf(stderr, "[cmdfifo] resize %dx%d\n", w, h);
+        }
         return;
     }
     if(!strncmp(cmd, "goto ", 5)) {

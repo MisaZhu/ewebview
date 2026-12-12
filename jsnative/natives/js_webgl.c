@@ -905,6 +905,7 @@ static int shade_getv(void* ud, const char* name, glsl_val* out) {
     return 0;
 }
 
+
 static void shade_setv(void* ud, const char* name, const glsl_val* v) {
     shade_ud* s = (shade_ud*)ud;
     int builtin = (name[0] == 'g' && name[1] == 'l' && name[2] == '_');
@@ -1086,6 +1087,12 @@ static void shade_fragment(gl_ctx* g, shade_ud* base, gl_nv* vary, int nvary, in
                               bd != NULL ? &bd->tc : NULL);
         if(gl_dbg_on()) {
             extern int gl_dbg_frag_n;   /* reset per draw: first fragments of EACH draw */
+            /* EWEB_GL_TXTFRAG: the label FS emitted gl_FragColor = 0,0,0,0 with
+             * rc=1/have=1, so dump the program's whole uniform table once. The
+             * type-6 branch is vec4(u_backgroundColor.rgb, u_backgroundColor.a *
+             * u_opacity) then .a *= skyOpacity(), and skyOpacity() returns
+             * 1-smoothstep(...) = 0 whenever u_skyHeight is 0 and v_pos.y > 0 -
+             * one dead uniform is enough to make every label invisible. */
             if(gl_dbg_frag_n < 3) {
                 fprintf(stderr, "[glfrag] xy=%d,%d rc=%d have=%d out=%.4g,%.4g,%.4g,%.4g in:",
                         x, y, rc, s.have_frag,
@@ -1479,9 +1486,15 @@ static int gl_index_esz(int type) {
  * buffer carries no byte store. */
 static int gl_index_at(gl_buffer* eb, int ei, int type) {
     int esz = gl_index_esz(type);
-    static int byteidx = -1;
-    if(byteidx < 0) byteidx = (getenv("EWEB_GL_BYTEIDX") != NULL) ? 1 : 0;
-    if(byteidx && eb->bdata != NULL && ei >= 0 && (int64_t)(ei + 1) * esz <= eb->nbytes) {
+    /* Byte-precise index read is the DEFAULT (the old EWEB_GL_BYTEIDX A/B gate
+     * left the float mirror active in plain runs: uint32 indices above 2^24
+     * round in the mirror and redirect the text/icon pass to wrong vertices,
+     * drawing garbage quads / giant triangles). Keep the mirror only as a
+     * fallback for buffers that carry no byte store. EWEB_GL_FLOATIDX=1 is a
+     * temporary A/B kill-switch restoring the old mirror path. */
+    static int floatidx = -1;
+    if(floatidx < 0) floatidx = (getenv("EWEB_GL_FLOATIDX") != NULL) ? 1 : 0;
+    if(!floatidx && eb->bdata != NULL && ei >= 0 && (int64_t)(ei + 1) * esz <= eb->nbytes) {
         const uint8_t* p = eb->bdata + (size_t)ei * esz;
         if(type == GL_UNSIGNED_BYTE) return p[0];
         if(type == GL_UNSIGNED_INT) { uint32_t v; memcpy(&v, p, 4); return (int)v; }
@@ -1966,6 +1979,9 @@ static void rasterize_verts(gl_ctx* g, int mode, gl_vertout** v, int count) {
     }
 }
 
+
+
+
 static var_t* gl_drawArrays(vm_t* vm, var_t* env, void* data) {
     g_gl_work_seq++;
     (void)data;
@@ -1982,6 +1998,7 @@ static var_t* gl_drawArrays(vm_t* vm, var_t* env, void* data) {
     for(int i = 0; i < count; ++i) {
         v[i] = fetch_vertex_a(g, g->program, first + i, 0);
         if(v[i] == NULL) { free(v); varena_trim(); return NULL; }
+        v[i]->dbg_idx = first + i;
     }
     if(gl_perf_on()) g_perf_vert_us += perf_now_us() - vt0;
     if(gl_dbg_on() && g->w > 1000 && count > 0) {
@@ -2193,6 +2210,8 @@ static var_t* gl_drawElements(vm_t* vm, var_t* env, void* data) {
     long nw0 = gl_dbg_nw, nd0 = gl_dbg_nd;
     gl_dbg_samp_n = 0;
     gl_dbg_frag_n = 0;
+    /* EWEB_TEXDBG: attribute the late red/green corruption: red/green pixel
+     * counts before/after each of the first 8 label-program draws. */
     rasterize_verts(g, mode, v, count);
     if(gl_dbg_on()) {
         static int gd_n = 0;
@@ -2258,6 +2277,7 @@ static var_t* gl_drawArraysInstancedANGLE(vm_t* vm, var_t* env, void* data) {
         for(int i = 0; i < count && ok; ++i) {
             v[i] = fetch_vertex_a(g, g->program, first + i, inst);
             ok = (v[i] != NULL);
+            if(ok) v[i]->dbg_idx = first + i;
         }
         if(!ok) break;
         rasterize_verts(g, mode, v, count);
@@ -2294,6 +2314,7 @@ static var_t* gl_drawElementsInstancedANGLE(vm_t* vm, var_t* env, void* data) {
             int idx = gl_index_at(eb, ei, itype);
             v[i] = fetch_vertex_a(g, g->program, idx, inst);
             ok = (v[i] != NULL);
+            if(ok) v[i]->dbg_idx = idx;
         }
         if(!ok) break;
         rasterize_verts(g, mode, v, count);
@@ -2414,6 +2435,27 @@ static var_t* gl_bufferData(vm_t* vm, var_t* env, void* data) {
         }
         bd_n++;
     }
+    /* TEMP DIAG (EWEB_TEXDBG): the SDF text program draws with a_vertex.x=NaN
+     * ([glvv]); scan every float upload to tell JS-born NaN from an engine
+     * conversion fault, and dump the offending 13-float vertex record. */
+    if(gl_texdbg_on() && b->fdata != NULL && b->nf > 0) {
+        static int nan_n = 0;
+        int first = -1, cnt = 0;
+        for(int i = 0; i < b->nf; ++i)
+            if(b->fdata[i] != b->fdata[i]) { ++cnt; if(first < 0) first = i; }
+        if(cnt > 0 && nan_n < 40) {
+            nan_n++;
+            int rec = first / 13, base = rec * 13;
+            fprintf(stderr, "[bufnan] target=%d nf=%d nan=%d first=%d rec=%d vals:", target, b->nf, cnt, first, rec);
+            for(int i = base; i < base + 13 && i < b->nf; ++i) fprintf(stderr, " %.6g", b->fdata[i]);
+            fprintf(stderr, "\n");
+            if(nan_n <= 4) {
+                fprintf(stderr, "[bufnan]   head:");
+                for(int i = 0; i < 26 && i < b->nf; ++i) fprintf(stderr, " %.6g", b->fdata[i]);
+                fprintf(stderr, "\n");
+            }
+        }
+    }
     if(gl_dbg_on() && target == GL_ELEMENT_ARRAY_BUFFER && b->bdata != NULL && b->nbytes >= 6) {
         static int ei_n = 0;
         if(ei_n < 64) {
@@ -2502,6 +2544,20 @@ static var_t* gl_bufferSubData(vm_t* vm, var_t* env, void* data) {
         fprintf(stderr, "[subdata] esz=%d start=%d n=%d nf=%d v3=%g v4=%g v5=%g\n",
                 esz, start, n, b->nf, b->nf > 3 ? b->fdata[3] : -1,
                 b->nf > 4 ? b->fdata[4] : -1, b->nf > 5 ? b->fdata[5] : -1);
+    /* TEMP DIAG (EWEB_TEXDBG): NaN scan after the subdata write (see gl_bufferData). */
+    if(gl_texdbg_on() && b->fdata != NULL) {
+        static int snan_n = 0;
+        int first = -1, cnt = 0;
+        for(int i = start; i < start + n && i < b->nf; ++i)
+            if(b->fdata[i] != b->fdata[i]) { ++cnt; if(first < 0) first = i; }
+        if(cnt > 0 && snan_n < 12) {
+            snan_n++;
+            int rec = first / 13, base = rec * 13;
+            fprintf(stderr, "[subnan] start=%d n=%d nan=%d first=%d rec=%d vals:", start, n, cnt, first, rec);
+            for(int i = base; i < base + 13 && i < b->nf; ++i) fprintf(stderr, " %.6g", b->fdata[i]);
+            fprintf(stderr, "\n");
+        }
+    }
     return NULL;
 }
 static var_t* gl_deleteBuffer(vm_t* vm, var_t* env, void* data) {
@@ -2566,6 +2622,16 @@ static var_t* gl_compileShader(vm_t* vm, var_t* env, void* data) {
     char* err = NULL;
     s->prog = glsl_compile(s->source ? s->source : "", stage, &err);
     s->compile_status = (s->prog != NULL) ? 1 : 0;
+    /* EWEB_GL_VSDUMP=<dir>: dump the REAL label VS source (rotateMat4 marker)
+     * so the offline bc repro can diff against the extracted bundle string. */
+    { const char* vd = getenv("EWEB_GL_VSDUMP");
+      if(vd && stage == GLSL_STAGE_VERTEX && s->source && strstr(s->source, "rotateMat4")) {
+          static int vsn = 0;
+          char path[512]; snprintf(path, sizeof path, "%s/vs_%d.glsl", vd, vsn++);
+          FILE* vf = fopen(path, "wb");
+          if(vf) { fputs(s->source, vf); fclose(vf);
+              fprintf(stderr, "[vsdump] %s len=%zu ok=%d\n", path, strlen(s->source), s->compile_status); }
+      } }
     if(err) { s->info_log = err; }
     if(s->compile_status == 0 && gl_dbg_on())
         fprintf(stderr, "[gldbg] compile FAIL stage=%d err=%s src=%.400s\n",
@@ -3433,7 +3499,22 @@ static void tex_upload_bitmap(gl_ctx* g, gl_texture* t, int xoff, int yoff,
     int bw = 0, bh = 0;
     uint32_t* data = (!is_canvas && g->cb.bitmap_data != NULL)
         ? g->cb.bitmap_data(g->embed_ctx, bmp, &bw, &bh) : NULL;
-    long upnz = 0;
+    /* Device-resolution backing: bw/bh may be dpr x the logical sw/sh (same
+     * mapping as gfx.set_pixel/get_pixel). A linear data[row*bw+x] walk reads
+     * interleaved half-rows at dpr>1 - skeletonised SDF glyphs downstream.
+     * Index the block's top-left device pixel, symmetric with get_pixel. */
+    int ddx = 1, ddy = 1;
+    if(data != NULL && sw > 0 && sh > 0 && bw >= sw && bh >= sh) {
+        ddx = bw / sw; ddy = bh / sh;
+        if(ddx < 1) ddx = 1;
+        if(ddy < 1) ddy = 1;
+    }
+    long upnz = 0, upr = 0, upg = 0, upb = 0;
+    /* EWEB_TEXDBG: per-channel non-zero counts. The label FS reads the SDF
+     * distance from the RED channel only (dist = distColor.r != 0. ? r : 0.),
+     * so an atlas that is RGB=0 / A=distance - which is exactly what a
+     * front-end TinySDF writes - yields dist 0 everywhere, alpha 0, and text
+     * that is drawn but invisible. Counting alpha alone cannot see that. */
     for(int row = 0; row < sh; ++row) {
         int dstrow = flip_y ? (yoff + sh - 1 - row) : (yoff + row);
         if(dstrow < 0 || dstrow >= t->h) continue;
@@ -3441,7 +3522,8 @@ static void tex_upload_bitmap(gl_ctx* g, gl_texture* t, int xoff, int yoff,
             int dstx = xoff + x;
             if(dstx < 0 || dstx >= t->w) continue;
             uint32_t c = 0;
-            if(data != NULL && row < bh && x < bw) c = data[(size_t)row * bw + x];
+            if(data != NULL && row * ddy < bh && x * ddx < bw)
+                c = data[(size_t)(row * ddy) * bw + x * ddx];
             else if(g->cb.get_pixel != NULL) c = g->cb.get_pixel(g->embed_ctx, bmp, x, row);
             uint8_t a = (uint8_t)(c >> 24), r = (uint8_t)(c >> 16),
                     gg = (uint8_t)(c >> 8), b = (uint8_t)c;
@@ -3453,11 +3535,15 @@ static void tex_upload_bitmap(gl_ctx* g, gl_texture* t, int xoff, int yoff,
             uint8_t* dst = t->rgba + ((size_t)dstrow * t->w + dstx) * 4;
             dst[0] = r; dst[1] = gg; dst[2] = b; dst[3] = a;
             if(a != 0) upnz++;
+            if(r != 0) upr++;
+            if(gg != 0) upg++;
+            if(b != 0) upb++;
         }
     }
     if(gl_texdbg_on())
-        fprintf(stderr, "[texup] bmp t=%p off=%d,%d wh=%dx%d src=%p data=%p bwh=%dx%d canvas=%d nz=%ld flip=%d\n",
-                (void*)t, xoff, yoff, sw, sh, bmp, (void*)data, bw, bh, is_canvas, upnz, flip_y);
+        fprintf(stderr, "[texup] bmp t=%p off=%d,%d wh=%dx%d src=%p data=%p bwh=%dx%d canvas=%d nz=%ld nzR=%ld nzG=%ld nzB=%ld premult=%d flip=%d\n",
+                (void*)t, xoff, yoff, sw, sh, bmp, (void*)data, bw, bh, is_canvas, upnz, upr, upg, upb,
+                (int)g->unpack_premult, flip_y);
 }
 /* Class-name tag of a bridge instance (see js_canvas.c tag_class). */
 static const char* obj_class_name(var_t* v) {
@@ -3538,7 +3624,28 @@ static int tex_resolve_source(gl_ctx* g, var_t* src, void** bmp, int* w, int* h,
                 char* ah = g->cb.el_get_attr(g->embed_ctx, src->value, "height");
                 if(aw != NULL) { int v = atoi(aw); if(v > 0) cw = v; mario_free(aw); }
                 if(ah != NULL) { int v = atoi(ah); if(v > 0) ch = v; mario_free(ah); }
-                void* b = g->cb.canvas_create(g->embed_ctx, key, cw, ch);
+                /* LOOKUP FIRST. canvas_create with real dims RESIZES an existing
+                 * backing store, and EWebCanvas::resize resets the bitmap even
+                 * when the size is unchanged (spec: every width/height assignment
+                 * resets it). That is exactly right for the width/height setters
+                 * but destructive here: texImage2D(canvas) only needs the handle
+                 * in order to READ it, so passing (cw,ch) wiped the very atlas it
+                 * was about to upload - every SDF glyph the page had drawn was
+                 * cleared before a single texel was read, which is why map labels
+                 * never reached the screen. Negative dims mean "resolve only,
+                 * never create, never resize"; fall back to a real create for a
+                 * canvas that has no backing store yet. */
+                void* b = g->cb.canvas_create(g->embed_ctx, key, -1, -1);
+                if(b == NULL) b = g->cb.canvas_create(g->embed_ctx, key, cw, ch);
+                /* EWEB_TEXDBG (temp): hit=1 means the lookup resolved an existing
+                 * store (no resize, no clear); hit=0 means it had to be created. */
+                if(getenv("EWEB_TEXDBG") != NULL) {
+                    struct timeval tv;
+                    gettimeofday(&tv, NULL);
+                    fprintf(stderr, "[texsrc] t=%lld key=%s cw=%d ch=%d hit=%d\n",
+                            (long long)tv.tv_sec * 1000 + (long long)(tv.tv_usec / 1000),
+                            key, cw, ch, (b != NULL));
+                }
                 if(id != NULL) mario_free(id);
                 if(b != NULL && g->cb.canvas_dims != NULL) {
                     g->cb.canvas_dims(g->embed_ctx, b, w, h);
@@ -3559,6 +3666,12 @@ static int tex_upload_imagedata(vm_t* vm, gl_ctx* g, gl_texture* t, int xoff, in
     tex_upload_bytes(vm, g, t, xoff, yoff, w, h, GL_RGBA, px);
     return 1;
 }
+/* EWEB_TEXDBG: atlas pixel-source shape dump (first 14 own member names). */
+static void texsrc_shape_each(const char* key, void* value, void* user_data) {
+    (void)value;
+    int* mn = (int*)user_data;
+    if(*mn < 14) { fprintf(stderr, " %s", key ? key : "?"); (*mn)++; }
+}
 static var_t* gl_texImage2D(vm_t* vm, var_t* env, void* data) {
     g_gl_work_seq++;
     (void)data;
@@ -3573,6 +3686,25 @@ static var_t* gl_texImage2D(vm_t* vm, var_t* env, void* data) {
         int w = js_arg_int(env, 3), h = js_arg_int(env, 4);
         int fmt = js_arg_int(env, 6), type = js_arg_int(env, 7);
         if(type != GL_UNSIGNED_BYTE || format_bpp(fmt) == 0) return NULL;
+        /* EWEB_TEXDBG: the SDF atlas arrived as a zero-length pixel array
+         * (n=0 nz=0); name the source object's class/length/byteLength and
+         * its backing buffer size to tell an empty view from a detached one. */
+        if(gl_texdbg_on() && w * h >= 1000000) {
+            var_t* px = js_arg(env, 8);
+            var_t* bl = px ? var_find_own_member_var(px, "byteLength") : NULL;
+            var_t* bf = px ? var_find_own_member_var(px, "buffer") : NULL;
+            fprintf(stderr, "[texsrc] wh=%dx%d class='%s' len=%d bl=%d buf=%p bufsz=%d ta=%d\n",
+                    w, h, obj_class_name(px),
+                    px ? var_get_int(var_find_own_member_var(px, "length")) : -1,
+                    bl ? var_get_int(bl) : -1, bf ? bf->value : NULL,
+                    bf ? (int)bf->size : -1, px ? var_is_typedarray(px) : 0);
+            if(px != NULL && !var_is_typedarray(px) && px->children.buckets != NULL) {
+                fprintf(stderr, "[texsrc]   members(%u):", (unsigned)hash_map_size(&px->children));
+                int mn = 0;
+                hash_map_iterate(&px->children, texsrc_shape_each, &mn);
+                fprintf(stderr, " proto='%s'\n", obj_class_name(var_get_prototype(px)));
+            }
+        }
         if(!tex_alloc(t, w, h)) return NULL;
         tex_upload_bytes(vm, g, t, 0, 0, w, h, fmt, js_arg(env, 8));
         return NULL;
@@ -3879,10 +4011,10 @@ static var_t* gl_getSupportedExtensions(vm_t* vm, var_t* env, void* data) {
     var_array_add(a, var_new_str(vm, "ANGLE_instanced_arrays"));
     /* drawElements / drawElementsInstancedANGLE decode GL_UNSIGNED_INT index
      * buffers, so the uint-index extension is genuinely honoured. amap's
-     * wrapper logs "supportedExtension not exist" per label batch without it.
-     * A/B-gated with EWEB_GL_BYTEIDX while isolating a map-canvas regression. */
-    if(getenv("EWEB_GL_BYTEIDX") != NULL)
-        var_array_add(a, var_new_str(vm, "OES_element_index_uint"));
+     * wrapper checks getSupportedExtensions() and logs "supportedExtension
+     * not exist" per label batch without it, then skips the batch - the map
+     * canvas stayed grey with decoded tiles in hand. Always advertise. */
+    var_array_add(a, var_new_str(vm, "OES_element_index_uint"));
     return a;
 }
 static var_t* gl_getExtension(vm_t* vm, var_t* env, void* data) {

@@ -618,6 +618,7 @@ void EWebEngine::initJsVm()
     cb.el_offset_parent_origin = jsElOffsetParentOrigin;
     cb.el_from_point = jsElFromPoint;
     cb.el_get_client_size = jsElGetClientSize;
+        cb.el_get_client_offset = jsElGetClientOffset;
     cb.get_scroll        = jsGetScroll;
     cb.get_document_size = jsGetDocumentSize;
     cb.get_viewport      = jsWebGetViewport;
@@ -764,6 +765,39 @@ static size_t jsxOpenArgStart(const std::string& s, size_t i)
     while(j < s.size() && s[j] != '(') j++;
     return (j < s.size()) ? j + 1 : std::string::npos;
 }
+/* True when `pos` falls INSIDE a JS string literal of `s`. SSR pages (amap
+ * flight rows) embed escaped copies of their inline bootstrap scripts inside
+ * push([1,"..."]) string literals; a probe anchor can match that copy too, and
+ * inserting probe code carrying real double quotes then terminates the outer
+ * literal -> the push script fails to compile -> its RSC rows are lost -> the
+ * flight reader ends early ("Connection closed.") -> React error boundary.
+ * Quote/escape state walk (comments skipped) keeps probes out of literals. */
+static bool jsPosInJsString(const std::string& s, size_t pos)
+{
+    char q = 0;
+    for(size_t i = 0; i < pos && i < s.size(); ++i) {
+        char c = s[i];
+        if(q != 0) {
+            if(c == '\\') { ++i; continue; }
+            if(c == q) q = 0;
+            continue;
+        }
+        if(c == '\'' || c == '"' || c == '`') { q = c; continue; }
+        if(c == '/' && i + 1 < s.size()) {
+            if(s[i + 1] == '/') {
+                while(i < s.size() && s[i] != '\n') ++i;
+                continue;
+            }
+            if(s[i + 1] == '*') {
+                i += 2;
+                while(i + 1 < s.size() && !(s[i] == '*' && s[i + 1] == '/')) ++i;
+                ++i;
+                continue;
+            }
+        }
+    }
+    return q != 0;
+}
 static std::string jsScriptModPatch(const std::string& url, const std::string& in)
 {
     /* Functional (non-diagnostic) patches: applied unconditionally because they
@@ -774,6 +808,758 @@ static std::string jsScriptModPatch(const std::string& url, const std::string& i
      * Matched structurally (by boundaryName) so github bundle redeployments
      * (which rename the minified identifiers) cannot silently disable it. */
     std::string out = in;
+    /* EWEB_MODPATCH_DBG: the unconditional amap fixes below print a miss line for
+     * every script body that lacks the needle, which says nothing about whether
+     * ANY body has it - and eight of the thirteen never log at all. Report the
+     * needles that actually matched, per body, so a redeploy that renamed an
+     * identifier shows up instead of silently disabling a load-bearing fix. */
+    const bool mpDbg = getenv("EWEB_MODPATCH_DBG") != nullptr;
+    std::string mpHits;
+    auto mpHit = [&](const char* tag) {
+        if(!mpDbg) return;
+        std::string t = std::string(",") + tag + ",";
+        if(("," + mpHits + ",").find(t) != std::string::npos) return;
+        if(!mpHits.empty()) mpHits += ',';
+        mpHits += tag;
+    };
+    /* PERMANENT FIX (no env gate): the two proven amap fixes below. Without them
+     * a run gets (a) unnamed-Actor id collisions on the shared worker bus
+     * (loadWordsByFront replies consumed by the wrong Actor -> SDF info empty ->
+     * measureText NaN) and (b) an rAF-starved LangSDF queue (one ~28ms glyph per
+     * ~0.5Hz poll). */
+    {
+        const char* ac = "function t(t,e,r){this.UD=!1,this.gI=this.gI.bind(this),this.target=t,this.parent=e,this.dI=r,this.pI={},this.bI=Browser.DW?1:0,this.target.addEventListener(\"message\",this.gI,!1)}";
+        const char* acr = "function t(t,e,r){this.UD=!1,this.gI=this.gI.bind(this),this.target=t,this.parent=e,r===undefined&&(window.__acu=(window.__acu||0)+1,r=\"@@U\"+window.__acu),this.dI=r,this.pI={},this.bI=Browser.DW?1:0,this.target.addEventListener(\"message\",this.gI,!1)}";
+        size_t pos2 = out.find(ac);
+        if(pos2 != std::string::npos) out.replace(pos2, strlen(ac), acr);
+        if(pos2 != std::string::npos) mpHit("AC");
+        /* Perpetual macro pump anchored on the exec(20)} tail of the render body. */
+        const char* dr = "n.bZ&&n.bZ.MZ.jQ.exec(20)}";
+        const char* drr = "n.bZ&&!window.__sdfPump&&(window.__sdfPump=1,setTimeout(function __p(){var __q=n.bZ.MZ.jQ;if(__q.xY())__q.exec(150);setTimeout(__p,0)},0)),n.bZ&&n.bZ.MZ.jQ.exec(20)}";
+        pos2 = out.find(dr);
+        if(pos2 != std::string::npos) out.replace(pos2, strlen(dr), drr);
+        if(pos2 != std::string::npos) mpHit("DR");
+        /* PERMANENT FIX (task-queue budget gate): exec's loop shifts EVERY
+         * queued task into a microtask synchronously (void Promise.then keeps
+         * the loop going with a stale budget); the head play burns the whole
+         * budget and every later play sees a NEGATIVE budget, no-ops and is
+         * unshifted back (LPLAY budget=-478/-2086). The serial-chain rewrite
+         * still lost ~70% of wall time: every 4 plays it yielded via a 0-ms
+         * setTimeout, and the congested macro queue turned each yield into a
+         * 3-7 s stall (amap205 gap analysis; sample: JS thread 97% in vm_run).
+         * Final form: ONE singleton microtask chain per manager that drains
+         * the queue to empty WITHOUT macro yields (play is sync for the SDF
+         * tasks; paused tasks go back to the queue head and are retried in
+         * the same drain). Fresh exec calls while the chain runs are no-ops;
+         * addTask re-arms via the frame lane once the chain exits. */
+        const char* exf = "t.prototype.exec=function(r){for(var n=this,i=(this.jV(),r),a=Date.now(),t=this;0<i&&\"break\"!==function(){var e=t.LV.shift();return e?void Promise.resolve().then(function(){var t=e.UQ.play(i);t instanceof Promise?t.then(function(t){n.O6t(t,e,i,r,a)})[\"catch\"](function(t){n.O6t({data:null,err:t},e,i,r,a)}):i=n.O6t(t,e,i,r,a)}):\"break\"}(););}";
+        const char* exfb = "t.prototype.exec=function(r){var n=this;if(n.__exOn)return;n.__exOn=1;this.jV();(function __step(){var e=n.LV.shift();if(!e){n.__exOn=0;return}Promise.resolve().then(function(){typeof __ewebCompute===\"function\"&&__ewebCompute(1000);var t=e.UQ.play(r);var __fin=function(t){n.O6t(t,e,r,r,Date.now());__step()};if(t instanceof Promise)t.then(__fin)[\"catch\"](function(t){__fin({data:null,err:t})});else __fin(t)})})();}";
+        pos2 = out.find(exf);
+        if(pos2 != std::string::npos) out.replace(pos2, strlen(exf), exfb);
+        if(pos2 != std::string::npos) mpHit("EXF");
+        /* MARIO_EXFSPLIT (temp): split the 5.8 s that the task-queue exec step
+         * costs (n=59, max=442 - MARIO_RXNATTR keyed the whole microtask body as
+         * ONE handler source, `typeof __ewebCompute==="function"&&...`, so its
+         * internals have never been attributed). The body is
+         *   __ewebCompute(1000) + e.UQ.play(r) + n.O6t(...) + __step()
+         * so time the first three separately and key them by the TASK (own-key
+         * name signature of e and e.UQ plus the play source head) instead of by
+         * "the queue". A per-call line carries the VALUE signature too, because
+         * if every task shares one play() the name signature collapses and the
+         * only remaining discriminator is the field values.
+         * Anchored on exfb, NOT exf: the unconditional EXF patch above already
+         * rewrote exf, so a probe looking for the original text always misses.
+         * Default OFF - without the env the emitted script is byte-identical. */
+        if(getenv("MARIO_EXFSPLIT") != nullptr) {
+            const char* exs = "t.prototype.exec=function(r){var n=this;if(n.__exOn)return;n.__exOn=1;this.jV();(function __step(){var e=n.LV.shift();if(!e){n.__exOn=0;return}Promise.resolve().then(function(){var __a=Date.now();typeof __ewebCompute===\"function\"&&__ewebCompute(1000);var __b=Date.now();var t=e.UQ.play(r);var __c=Date.now();var __fin=function(t){var __d=Date.now();n.O6t(t,e,r,r,Date.now());if(typeof __ewebExSplit===\"function\")__ewebExSplit(e,__b-__a,__c-__b,Date.now()-__d,Date.now()-__a);__step()};if(t instanceof Promise)t.then(__fin)[\"catch\"](function(t){__fin({data:null,err:t})});else __fin(t)})})();}";
+            size_t xp = out.find(exfb);
+            if(xp != std::string::npos) { out.replace(xp, strlen(exfb), exs); mpHit("EXFSPLIT"); }
+            else fprintf(stderr, "[modpatch] miss EXFSPLIT\n");
+            /* Value signature reads descriptors, never o[n] directly: a getter
+             * on a task field would otherwise run as a probe side effect. */
+            const char* exsPre = R"EXS((function(){if(window.__ewebExSplit)return;window.__ewebExW=(window.__ewebExW||0)+1;var A=window.__ewebEx={n:0,by:{},w:window.__ewebExW,t0:Date.now()};function nm(o){var k=[],n;try{if(o&&o.constructor&&o.constructor.name)k.push("c="+o.constructor.name)}catch(x){}try{for(n in o){if(Object.prototype.hasOwnProperty.call(o,n))k.push(n)}}catch(x){}k.sort();return k.join(",").slice(0,140)}function vl(o){var k=[],n,G=Object.getOwnPropertyDescriptor;if(!G)return nm(o);try{for(n in o){var d=G(o,n);if(!d)continue;if(d.get||d.set){k.push(n+"=accessor");continue}var v=d.value,t=typeof v;if(t==="function")k.push(n+"=fn:"+Function.prototype.toString.call(v).slice(0,30));else if(t==="object"&&v===null)k.push(n+"=null");else if(t==="object")k.push(n+"=obj:"+nm(v).slice(0,40));else k.push(n+"="+t+"("+String(v).slice(0,20)+")")}}catch(x){}k.sort();return k.join(" ").slice(0,220)}function ps(e){try{return Function.prototype.toString.call(e.UQ.play).slice(0,48)}catch(x){return "?"}}window.__ewebExSplit=function(e,mc,mp,mo,mt){var k="T["+nm(e)+"] U["+nm(e&&e.UQ)+"] P["+ps(e)+"]",d=A.by[k]||(A.by[k]={n:0,mc:0,mp:0,mo:0,mt:0,max:0});A.n++;d.n++;d.mc+=mc;d.mp+=mp;d.mo+=mo;d.mt+=mt;if(mt>d.max)d.max=mt;console.log("[EXS] w="+A.w+" t="+(Date.now()-A.t0)+" n="+A.n+" cmp="+mc+" play="+mp+" o6t="+mo+" tot="+mt+" | "+k+" | V["+vl(e)+"] U["+vl(e&&e.UQ)+"]")}})();)EXS";
+            out = std::string(exsPre) + out;
+        }
+        /* PERF (native SDF kernel): TinySDF.Ce's two numeric loops (the 1024-px
+         * seeding pass and the two edt() sweeps) run as one __ewebSDF call
+         * (js_web.c). The canvas read, the RU() control-char early out and the
+         * `info` construction stay in JS, so the only behaviour that moves is
+         * the arithmetic. Bit-exactness against the JS path was proven in the
+         * real page by an in-page diff gate (bitmap bytes + bbox) before this
+         * was made unconditional: 40/40 identical, 0 mismatch, 0 native NULL,
+         * reproduced across two independent runs. If the native kernel is
+         * unavailable the call yields null and the original JS path runs. */
+        const char* a1 = "if(this.RU(s))return{bitmap:o,info:i};";
+        const char* r1 = "if(this.RU(s))return{bitmap:o,info:i};var __b=typeof __ewebSDF===\"function\"?__ewebSDF(r,e,a.data,this.TU.value,this.AU.value,this.radius,this.MU,o):null;if(__b){var __w=this.getWidth(t,__b[3]-__b[1]);return{bitmap:o,info:32===s?[6,6,0,-21,9,0,0,r,e]:[__w,__b[2]-__b[0],__b[1],-__b[0]+this.buffer,__w,__b[1]-3,__b[0]-3,r,e]}}";
+        size_t p = out.find(a1);
+        if(p != std::string::npos) { out.replace(p, strlen(a1), r1); mpHit("SDFNAT"); }
+        else fprintf(stderr, "[modpatch] miss SDFNAT\n");
+        /* PERMANENT FIX (SDF pump rides the frame lane): the 0-ms macro pump
+         * starves behind the congested setTimeout queue (PMP beats 5-8 s apart
+         * -> ~4 glyphs/s, langchain never settles). The RenderThread rAF chain
+         * stays alive while work remains (O6t.unshift -> taskclear/addTask ->
+         * setNeedUpdate re-arm) and ticks every frame lane pass (JH beats
+         * prove it). With the budget-gated exec above, raising the render
+         * lane's exec(20) to exec(150) buys ~5 glyphs per frame instead of one
+         * 28 ms glyph per poll. Runs after the pump insertions so it rewrites
+         * the surviving exec(20)} tail in both plain and pump-added bodies. */
+        const char* dr2 = "n.bZ&&n.bZ.MZ.jQ.exec(20)}";
+        const char* dr2r = "n.bZ&&n.bZ.MZ.jQ.exec(300)}";
+        pos2 = 0;
+        while((pos2 = out.find(dr2, pos2)) != std::string::npos) {
+            out.replace(pos2, strlen(dr2), dr2r);
+            pos2 += strlen(dr2r);
+            mpHit("DR2");
+        }
+        /* PERMANENT FIX (worker label queue pump): the worker's jQ rides a
+         * RenderThread whose rAF chain dies after Jv ticks; a LoadDynamicsTask
+         * that pauses mid-play is unshifted back but nothing re-arms until the
+         * NEXT addTask burst (~7 s later), so 29 queued label tiles drained 3
+         * in 80 s and the text pass stayed lp=0. Re-arm whenever work remains
+         * (setNeedUpdate resets Jv and to()s the 50 ms worker timer) and raise
+         * the per-tick budget 10->150 ms. Anchored on the exec(10)} tail so it
+         * covers both the plain body and the WRD-probed one. */
+        const char* wq = "a.jQ.exec(10)}";
+        const char* wqr = "a.jQ.exec(150),a.jQ.xY()&&a.yY.setNeedUpdate(!0)}";
+        pos2 = out.find(wq);
+        if(pos2 != std::string::npos) out.replace(pos2, strlen(wq), wqr);
+        if(pos2 != std::string::npos) mpHit("WQ");
+        /* PERMANENT FIX (worker busy gate never flushes): setMainThreadBusy only
+         * drains $w when busy flips false, and busy clears on moveend - which
+         * the map loop emits after 5 stable-center frames. The engine's rAF
+         * lane ticks ~5-6 s apart under load (amap209: _$=1->2->3 crawl), so
+         * moveend lands minutes late and EVERY dynamicTextVerticeLoadedByTile
+         * reply strands in $w (WVH Zw=1 qw=0->6, MUU/DTV/RO=0, lp=0). The gate
+         * is a jank optimization for a parallel main thread; this engine is
+         * single-threaded, so force Zw=false and always drain. Anchor on the
+         * gate+flush tail shared by the plain and SB-probed bodies. */
+        const char* bg = "if(this.Zw=t,!this.Zw)for(var e=0,o=this.$w;e<o.length;e++){var h=o[e];h.done?h.done(null,h.data):this.Uh.send(h.type,h.data)}this.$w=[]";
+        const char* bgr = "if(this.Zw=!1,1)for(var e=0,o=this.$w;e<o.length;e++){var h=o[e];h.done?h.done(null,h.data):this.Uh.send(h.type,h.data)}this.$w=[]";
+        pos2 = out.find(bg);
+        if(pos2 != std::string::npos) { out.replace(pos2, strlen(bg), bgr); mpHit("BUSYGATE"); }
+        else fprintf(stderr, "[modpatch] miss BUSYGATE\n");
+        /* PERMANENT FIX (SDF reply FIFO head-of-line block): Hu delivers only
+         * xc[0] once Xu[xc[0]] is ready. Under this engine the earliest tile
+         * (key=2, a 200+ glyph charset) starves behind newer LIFO-completing
+         * tasks and its MI Promise never settles, so xc[0] stays unready and
+         * EVERY later completed tile (10+ ready in Xu) is blocked -> the main
+         * dynamicTextSDFInfoLoaded draw trigger never fires -> no text at all.
+         * Each tile's SDF info is independent (keyed by range), so delivery
+         * order is not semantically required: scan xc for the FIRST ready key
+         * and deliver it, skipping the stuck head. Anchored on the Hu body tail. */
+        const char* huo = "r&&(t=this.Xu[r])&&(this.xc.shift(),(e=this.bc[r])?e.cb(t):console.error(\"sdf task error\"),delete this.Xu[r],delete this.bc[r],this.Hu())}";
+        const char* huor = "(function(){for(var i=this.xc,j=0;j<i.length;j++){var r=i[j];if(this.Xu[r]!==undefined){var t=this.Xu[r],e=this.bc[r];i.splice(j,1);e?e.cb(t):console.error(\"sdf task error\");delete this.Xu[r];delete this.bc[r];this.Hu();return}}}).call(this)}";
+        pos2 = out.find(huo);
+        if(pos2 != std::string::npos) { out.replace(pos2, strlen(huo), huor); mpHit("HUOOO"); }
+        else fprintf(stderr, "[modpatch] miss HUOOO\n");
+        /* PERMANENT FIX (label feed self-drain): the main thread's pull window
+         * (innerLabelsLoadData bursts) closes once map tiles settle, but label
+         * decode keeps writing tileKeyMap for ~20 s more; YE only drains on a
+         * pull, so late tiles strand and the text pass stays lp=0 (amap188:
+         * 28/29 drains empty). Cache the last pull request on the worker and
+         * self-drain 300 ms after every decode-label write batch. Empty drains
+         * are no-ops (isEmpty -> l({})). */
+        const char* ilqc = "i.prototype.innerLabelsLoadData=function(i,t,e){this.NQ.loadData(t,e)}";
+        const char* ilqcr = "i.prototype.innerLabelsLoadData=function(i,t,e){this.__lastIL=t;this.NQ.loadData(t,e)}";
+        pos2 = out.find(ilqc);
+        if(pos2 != std::string::npos) out.replace(pos2, strlen(ilqc), ilqcr);
+        if(pos2 != std::string::npos) mpHit("ILQC");
+        const char* sd = "}return y},t}(),FlyDataRequestTask";
+        const char* sdr = "}var __w=this.data.x6t;__w&&__w.__lastIL&&__w.NQ&&setTimeout(function(){__w.NQ.loadData(__w.__lastIL)},300);return y},t}(),FlyDataRequestTask";
+        pos2 = out.find(sd);
+        if(pos2 != std::string::npos) out.replace(pos2, strlen(sd), sdr);
+        if(pos2 != std::string::npos) mpHit("SD");
+        /* PERMANENT FIX (SDF glyph cross-tile dedup): every label tile asks the
+         * main thread to rebuild its FULL charset (worker FU always reports
+         * DU:[]), and Jn.pG never consults the Ju cache, so common glyphs are
+         * re-rendered + re-EDT'd per tile at ~29 ms/glyph in this VM (LPLAY
+         * 103 glyphs/80 s, langchain never settles -> LDQ=0 -> text lp=0).
+         * SDFCombine already strips the bitmap and returns {range,info,pos}
+         * referencing the shared atlas, and Ju stores exactly that, so cached
+         * entries can be replayed verbatim; only unseen glyphs ride the
+         * LangSDF->SDFCombine chain. */
+        const char* pgd = "Jn.prototype.pG=function(t){var n=this,i=t.mG,s=t.cb;";
+        const char* pgdr = "Jn.prototype.pG=function(t){var n=this,i=t.mG,s=t.cb;var __hit=[],__new=[];for(var __k=0;__k<i.length;__k++){var __e=i[__k],__c=n.info&&n.info[__e];__c&&__c.pos&&__c.info&&__c.info[__e]?__hit.push({range:__e,info:__c.info[__e],pos:__c.pos}):__new.push(__e)}window.__pgHit=(window.__pgHit||0)+__hit.length;window.__pgNew=(window.__pgNew||0)+__new.length;window.__pgdn=(window.__pgdn||0)+1;window.__pgdn<40&&console.log(\"[PGD] n=\"+window.__pgdn+\" hit=\"+__hit.length+\" new=\"+__new.length+\" inf=\"+Object.keys(n.info||{}).length+\" req0=\"+i[0]+\" inf0=\"+Object.keys(n.info||{})[0]);if(!__new.length){s(__hit);return}i=__new;";
+        pos2 = out.find(pgd);
+        if(pos2 != std::string::npos) { out.replace(pos2, strlen(pgd), pgdr); mpHit("PGD"); }
+        else fprintf(stderr, "[modpatch] PERM miss PGD\n");
+        const char* pgc = "n.Ju(i),s(i)";
+        const char* pgcr = "n.Ju(i),s(__hit.concat(i))";
+        pos2 = out.find(pgc);
+        if(pos2 != std::string::npos) { out.replace(pos2, strlen(pgc), pgcr); mpHit("PGC"); }
+        else fprintf(stderr, "[modpatch] PERM miss PGC\n");
+        /* PERMANENT FIX (late SDF info strands label text): LoadDynamicsTask.hQ
+         * fills each label's EG via R_.mz(char), which returns null while the
+         * worker SDFManager.info lacks that char. The main-thread vertex builder
+         * skips null-EG chars (continue), and tileSdfInfoFinished - the designed
+         * "info arrived, rebuild labels" event - has listeners (Ia->Aa) but NO
+         * emit point anywhere in the bundle, so labels built before their glyphs
+         * settle stay textless forever (run306: t2=138 only when info won the
+         * race; run307/308: t2=0). Queue every tile whose EG still has nulls and
+         * replay hQ + the tile vertex cb after each worker Ju merge; the main
+         * dynamicTextVerticeLoaded handler merges the refreshed labels into the
+         * existing tile (rO/xa/JE + t0), so a replay is an in-place update, not
+         * a duplicate. Bounded retries per tile; a tile drops out once complete
+         * or after the cap (chars that never ride any SDF range). Anchors: the
+         * play offset-advance comma chain (statement level; the hQ call site
+         * sits inside an &&-chained comma expression where a ';' injection is
+         * a syntax error), and the worker MI settle tail. */
+        const char* ldp = "this.offset++,this.cb({data:h})";
+        const char* ldpr = "this.offset++,(function(){if(u&&u.length)for(var __i=0;__i<u.length;__i++){var __e=u[__i].EG;if(__e){for(var __k in __e)if(!__e[__k]){var __p=window.__ldPend||(window.__ldPend=[]),__f=!1;for(var __j=0;__j<__p.length;__j++)if(__p[__j].zo===n.zo){__p[__j].tries=0,__f=!0;break}__f||__p.push({zo:n.zo,task:this,n:n,r:r,x:x,tries:0});break}}}}).call(this),this.cb({data:h})";
+        pos2 = out.find(ldp);
+        if(pos2 != std::string::npos) { out.replace(pos2, strlen(ldp), ldpr); mpHit("LDPEND"); }
+        else fprintf(stderr, "[modpatch] PERM miss LDPEND\n");
+        const char* jdr = "n.Ju(t),r(t)})},t.prototype.pG=";
+        const char* jdrr = "n.Ju(t),r(t);(function(){var __p=window.__ldPend;if(!__p||!__p.length)return;for(var __i=__p.length-1;__i>=0;__i--){var __e=__p[__i];if(__e.tries++>12){__p.splice(__i,1);continue}var __u=__e.task.hQ(__e.n,__e.task.ZL),__ok=!0;for(var __j=0;__j<__u.length;__j++){var __g=__u[__j].EG;if(__g)for(var __k in __g)if(!__g[__k]){__ok=!1;break}}if(__ok){__p.splice(__i,1);__e.task.cb({data:[{data:__e.x,XE:__u,tag:__e.r}]});window.__ldrn=(window.__ldrn||0)+1,window.__ldrn<40&&console.log(\"[LDR] replay ok tiles=\"+__p.length)}}}).call(n)})},t.prototype.pG=";
+        pos2 = out.find(jdr);
+        if(pos2 != std::string::npos) { out.replace(pos2, strlen(jdr), jdrr); mpHit("JDR"); }
+        else fprintf(stderr, "[modpatch] PERM miss JDR\n");
+    }
+    /* PERMANENT FIX (measureText composite-key scan): SDFManagerWorker's
+     * measureText resolves one advance per element through
+     * nc.get(d) -> info[d].info[d][4] -> a `for(var v in info)` scan for a
+     * composite key containing d. The scan result is only written to nc when it
+     * is truthy, so a zero advance or a miss re-ran the whole O(|info|) scan on
+     * EVERY later call for that element - and each iteration rebuilt the
+     * `d+"|"` / `"|"+d` needles. Measured in-page: 470 scans x 599 keys =
+     * 281,530 iterations with ZERO hits, 16.5 s of the 18.1 s measureText total
+     * (99.8% of LabelBucket.BO's XO/CT path).
+     *
+     * Fix: hoist both needles out of the for-in, and memoise the NEGATIVE scan
+     * result per element. The memo is versioned on this.range.length, which is
+     * an exact version counter for info: Ju is the only writer of this.info and
+     * it does this.range.push(a) for every key it adds (destroy resets both), so
+     * a memo entry can never outlive the info snapshot it was computed from.
+     * A scan that DOES hit is untouched (it caches into nc exactly as before,
+     * and a falsy hit still re-scans), so the only behaviour that changes is
+     * skipping work that provably yields nothing.
+     *
+     * Verified before being made unconditional: an in-page gate ran this body
+     * and the untouched original on the same 4500 production calls and compared
+     * the results - bad=0, bit-identical. A standalone harness additionally
+     * covered the info-growth invalidation (a composite key added after a
+     * negative memo is still picked up). Wall clock, 120 s window, visual
+     * stability (first frame equal to the last): baseline 114437 / 114478 ms,
+     * fixed 58206 / 64331 / 68233 ms. */
+    {
+        const char* mfa = R"MT(t.prototype.measureText=function(t,e){for(var r=CONSTS.ic,n=0,i=this.info,a=e/this._size,o=this.nc,s=0,u=t;s<u.length;s++){var f,c,l=u[s],h=void 0,d=l;if((h=o.get(d))||i.hasOwnProperty(d)&&(c=i[d].info[d])&&this.nc.set(l,h=c[4]),!h)for(var v in i)(v.includes(d+"|")||v.includes("|"+d))&&(f=v.split("|").length,c=i[v].info[v])&&(v=Math.floor(c[4]/f),this.nc.set(l,h=v));n+=(h+r)*a}return n})MT";
+        const char* mfr = R"MF(t.prototype.measureText=function(t,e){for(var r=CONSTS.ic,n=0,i=this.info,a=e/this._size,o=this.nc,s=0,u=t;s<u.length;s++){var f,c,l=u[s],h=void 0,d=l;if((h=o.get(d))||i.hasOwnProperty(d)&&(c=i[d].info[d])&&this.nc.set(l,h=c[4]),!h){var __V=this.range?this.range.length:0,__N=this.__mtNeg;if(!__N||__N.v!==__V)__N=this.__mtNeg={v:__V,m:{}};if(__N.m[d]!==1){var __A=d+"|",__B="|"+d,__hit=0;for(var v in i)(v.includes(__A)||v.includes(__B))&&(f=v.split("|").length,c=i[v].info[v])&&(__hit=1,v=Math.floor(c[4]/f),this.nc.set(l,h=v));if(!__hit)__N.m[d]=1}}n+=(h+r)*a}return n})MF";
+        size_t mfp = out.find(mfa);
+        if(mfp != std::string::npos) { out.replace(mfp, strlen(mfa), mfr); mpHit("MTFIX"); }
+        else fprintf(stderr, "[modpatch] miss MTFIX\n");
+    }
+    /* MARIO_CANVASCAN (temp): the map draws geometry and icons but no labels, and
+     * the GL side says the 4096x4096 SDF atlas is uploaded with n=0 nz=0 while
+     * the label program still emits ~198k type-2 vertices. "Atlas empty" has two
+     * very different causes - the JS side never wrote ink into that canvas, or it
+     * did and the engine's readback cannot see it - and only the page can tell
+     * them apart.
+     *
+     * v1 read a single 512x512 window at the origin and concluded "nothing was
+     * written", which is not a safe reading: the 565 putImageData calls each
+     * carry a 32x32 glyph (pidlen=4096), so 578k inked pixels are scattered over
+     * a 16M-pixel atlas and the origin window is expected to miss them. v2
+     * therefore (a) records every putImageData's dx/dy/extent and the union
+     * bounding box, (b) samples 32 full-width 1px bands across the whole canvas
+     * AND across that bounding box - a 32px-tall glyph is expected to straddle
+     * ~4.4 of those bands, so the scan cannot miss a populated atlas - and
+     * (c) runs a self-test on a private 64x64 canvas that exercises each link of
+     * the putImageData chain separately: getImageData offset (sx/sy), putImageData
+     * offset (dx/dy), data-array writeback (the cached @@iddata view), and the
+     * 7-argument dirty rect. A self-test result is a fact about the engine, not
+     * an inference from amap's own canvases.
+     *
+     * Counting and reading only: no call is dropped, reordered or altered, the
+     * scan bypasses its own getImageData wrapper so its reads do not inflate the
+     * page's counters, and every sample loop stays bounded so the probe cannot
+     * dominate a 16M-pixel atlas. */
+    if(getenv("MARIO_CANVASCAN") != nullptr) {
+        const char* cvsPre = R"CVS((function(){if(window.__ewebCvs)return;window.__ewebCvs=1;var L=window.__ewebCvsList=[];function smp(d){var n=d.length;if(!n)return null;var st=Math.max(4,Math.floor(n/4/4096)*4),nz=0,mn=255,mx=0,i;for(i=3;i<n;i+=st){var a=d[i];if(a!==0)nz++;if(a<mn)mn=a;if(a>mx)mx=a}return [nz,mn,mx]}function R(c,sx,sy,sw,sh){var x=c.__ewebC2d,og=c.__ewebOG;if(!x||!og)return 'noctx';try{var d=og.apply(x,[sx,sy,sw,sh]).data,nz=0,i;for(i=3;i<d.length;i+=4)if(d[i]!==0)nz++;return nz+'/'+d.length}catch(e){return 'E:'+e}}function bands(c,x0,y0,w,h){var x1=x0+w,y1=y0+h;if(x0<0)x0=0;if(y0<0)y0=0;if(x1>c.width)x1=c.width;if(y1>c.height)y1=c.height;w=x1-x0;h=y1-y0;if(w<=0||h<=0)return 'empty';var bh=8,n=Math.max(1,Math.min(32,Math.floor(h/bh))),nz=0,hit=0,k,y,d,cc,i;for(k=0;k<n;k++){y=y0+k*bh;try{d=c.__ewebOG.apply(c.__ewebC2d,[x0,y,w,bh]).data}catch(e){return 'E:'+e}cc=0;for(i=3;i<d.length;i+=4)if(d[i]!==0)cc++;nz+=cc;if(cc>0)hit++}return nz+'/'+hit+'/'+n}function wrap2d(c,ctx,st){if(!ctx||ctx.__ewebW)return;ctx.__ewebW=1;c.__ewebC2d=ctx;var m={fillText:'ft',strokeText:'st',drawImage:'di',fillRect:'fr',clearRect:'cr'};for(var k in m){(function(nm,key){var o=ctx[nm];if(typeof o!=='function')return;ctx[nm]=function(){st[key]++;return o.apply(ctx,arguments)}})(k,m[k])}var op=ctx.putImageData;if(typeof op==='function'){c.__ewebOP=op;ctx.putImageData=function(im,dx,dy){st.pid++;var __t=Date.now();if(st.pid===1)st.pt0=__t;st.pt1=__t;try{var w=im&&im.width,h=im&&im.height,a=arguments.length;if(st.first.length<6)st.first.push(dx+','+dy+','+w+'x'+h+',a'+a);if(dx<st.bb[0])st.bb[0]=dx;if(dy<st.bb[1])st.bb[1]=dy;if(dx+(w||0)>st.bb[2])st.bb[2]=dx+(w||0);if(dy+(h||0)>st.bb[3])st.bb[3]=dy+(h||0);if(im&&im.data){st.pidlen=im.data.length;var s=smp(im.data);if(s){st.pidnz+=s[0];if(s[1]<st.pidmn)st.pidmn=s[1];if(s[2]>st.pidmx)st.pidmx=s[2]}}}catch(x){}return op.apply(ctx,arguments)}}var og=ctx.getImageData;if(typeof og==='function'){c.__ewebOG=og;ctx.getImageData=function(){var r=og.apply(ctx,arguments);st.gid++;try{if(r&&r.data){st.gidlen=r.data.length;var s=smp(r.data);if(s){st.gidnz+=s[0];if(s[1]<st.gidmn)st.gidmn=s[1];if(s[2]>st.gidmx)st.gidmx=s[2]}}}catch(x){}return r}}}function hookEl(c){if(c.__ewebH)return;c.__ewebH=1;var st=c.__ewebSt={ft:0,st:0,cr:0,pid:0,pidnz:0,pidlen:0,pidmn:255,pidmx:0,pt0:0,pt1:0,di:0,fr:0,gid:0,gidnz:0,gidlen:0,gidmn:255,gidmx:0,c2d:0,cgl:0,first:[],bb:[1e9,1e9,-1e9,-1e9]};var g=c.getContext;if(typeof g==='function'){c.getContext=function(k){var ctx=g.apply(c,arguments);try{if(String(k)==='2d'){st.c2d++;wrap2d(c,ctx,st)}else st.cgl++}catch(x){}return ctx}}}var CE=document.createElement;document.createElement=function(t){var e=CE.apply(this,arguments);try{if(String(t).toLowerCase()==='canvas'){L.push(e);hookEl(e)}}catch(x){}return e};function scan(tag){var o=[];for(var i=0;i<L.length;i++){var c=L[i],s=c.__ewebSt||{},w=c.width,h=c.height,all='-',bbr='-',t512='-';try{var x=c.__ewebOG;if(x&&w&&h){all=bands(c,0,0,w,h);if(s.bb&&s.bb[2]>s.bb[0]&&s.bb[3]>s.bb[1])bbr=bands(c,s.bb[0],s.bb[1],s.bb[2]-s.bb[0],s.bb[3]-s.bb[1]);t512=R(c,0,0,Math.min(w,512),Math.min(h,512))}}catch(e){all='E:'+e}o.push('#'+i+' '+w+'x'+h+' c2d='+(s.c2d||0)+' cgl='+(s.cgl||0)+' ft='+(s.ft||0)+' pid='+(s.pid||0)+' pidnz='+(s.pidnz||0)+' pidA='+(s.pidmn===255?'-':s.pidmn)+'..'+(s.pidmx||0)+' pidlen='+(s.pidlen||0)+' gid='+(s.gid||0)+' gidnz='+(s.gidnz||0)+' gidA='+(s.gidmn===255?'-':s.gidmn)+'..'+(s.gidmx||0)+' gidlen='+(s.gidlen||0)+' di='+(s.di||0)+' fr='+(s.fr||0)+' cr='+(s.cr||0)+' pidT='+(s.pt0||0)+'..'+(s.pt1||0)+' bb='+(s.bb?s.bb.join(','):'-')+' first='+(s.first&&s.first.length?s.first.join(';'):'-')+' ink512='+t512+' all='+all+' bbs='+bbr+' dom='+(c.parentNode?1:0))}console.log('[CVS] '+tag+' n='+L.length+' | '+o.join(' || '))}function selftest(){var out=[];function big(tag,w,h){var c=document.createElement('canvas');c.width=w;c.height=h;var x=c.getContext('2d'),i;x.fillStyle='#00ff00';x.fillRect(0,0,32,32);var a=R(c,0,0,32,32);var im=x.createImageData(32,32),d=im.data;for(i=0;i<d.length;i+=4){d[i]=255;d[i+1]=0;d[i+2]=0;d[i+3]=255}x.putImageData(im,64,0);var b=R(c,64,0,32,32);var e=R(c,0,0,w,8);c.width=1;c.height=1;return tag+'='+a+'/'+b+'/'+e}try{var c=document.createElement('canvas');c.width=64;c.height=64;var x=c.getContext('2d'),i;x.fillStyle='#ff0000';x.fillRect(0,0,32,32);out.push('A0='+R(c,0,0,1,1));out.push('A1='+R(c,40,40,1,1));out.push('A2='+R(c,0,0,32,32));var im=x.createImageData(4,4),d=im.data;for(i=0;i<d.length;i+=4){d[i]=0;d[i+1]=255;d[i+2]=0;d[i+3]=255}x.putImageData(im,40,40);out.push('B0='+R(c,40,40,4,4));out.push('B1='+R(c,41,41,1,1));out.push('B2='+R(c,10,10,1,1));out.push('B3='+R(c,0,40,64,1));var im2=x.getImageData(40,40,4,4),d2=im2.data;out.push('C0='+d2[0]+','+d2[1]+','+d2[2]+','+d2[3]);for(i=0;i<d2.length;i+=4){d2[i]=0;d2[i+1]=0;d2[i+2]=255;d2[i+3]=255}x.putImageData(im2,8,8);out.push('C1='+R(c,8,8,4,4));var im3=x.createImageData(8,8),d3=im3.data;for(i=0;i<d3.length;i+=4){d3[i]=255;d3[i+1]=255;d3[i+2]=0;d3[i+3]=255}x.putImageData(im3,20,20,0,0,2,2);out.push('D0='+R(c,20,20,2,2));out.push('D1='+R(c,22,22,2,2));out.push('G='+R(c,0,0,64,64));var c5=document.createElement('canvas');c5.width=256;c5.height=256;var x5=c5.getContext('2d');x5.save();x5.beginPath();x5.rect(0,0,10,10);x5.clip();var im6=x5.createImageData(32,32),d6=im6.data;for(i=0;i<d6.length;i+=4){d6[i]=255;d6[i+1]=255;d6[i+2]=0;d6[i+3]=255}x5.putImageData(im6,64,64);x5.restore();out.push('K0='+R(c5,64,64,32,32));out.push('K1='+R(c5,0,0,10,10));out.push(big('L',512,512));out.push(big('J',1024,1024));out.push(big('I',2048,2048));out.push(big('H',4096,4096))}catch(e){out.push('X:'+e)}console.log('[CVST] '+out.join(' | '))}window.__ewebCvsScan=scan;setTimeout(function(){selftest();scan('t4')},4000);setTimeout(function(){scan('t10')},10000);setTimeout(function(){scan('t20')},20000);setTimeout(function(){scan('t40')},40000)})();)CVS";
+        out = std::string(cvsPre) + out;
+        mpHit("CANVASCAN");
+    }
+    /* MARIO_RXNATTR (temp): attribute the JS work inside the ~2200 native
+     * Promise reaction drains that gate the first screen. The delimitation
+     * (fs_tl.py + a MARIO_PMDRAIN/timerslow join) showed 2194 promise drains
+     * scheduled in 0..content_ms, the >=50 ms ones alone costing 10.9 s and
+     * saturating the 5000 ms micro slice in every poll. The drain trampoline is
+     * native, so [timerslow] can only report "native_promise_drain took N ms" -
+     * it cannot say WHICH reaction handler burned it. Wrap Promise.prototype
+     * .then so every handler is timed and keyed by its own source text; the
+     * engine's native Promise and the drain trampoline are untouched, only the
+     * handler identity is wrapped.
+     * try/catch + rethrow, NOT try/finally: mario does not run a finally block
+     * when a throw leaves the try (a throwing reaction would otherwise vanish
+     * from the totals). Log-only: the chained promise and the handler's return
+     * value / throw are forwarded unchanged.
+     * KNOWN GAP: mario's async/await rides promise_await_reaction with native
+     * closures, not .then, so await-driven reactions are invisible here. The
+     * gap is measurable - compare [RXN] ms against the 10.9 s drain total. */
+    if(getenv("MARIO_RXNATTR") != nullptr) {
+        const char* rxPre = R"RXN((function(){var P=window.Promise;if(!P||!P.prototype||P.prototype.__rxn)return;var A=window.__rxn={n:0,ms:0,by:{},t0:Date.now()};var O=P.prototype.then;function K(f,r){try{var s=Function.prototype.toString.call(f);if(s.length>110)s=s.slice(0,110);return (r?"R:":"F:")+s}catch(e){return r?"R:?":"F:?"}}function D(){var ks=Object.keys(A.by).sort(function(a,b){return A.by[b].ms-A.by[a].ms});var o=[];for(var i=0;i<ks.length&&i<10;i++){var e=A.by[ks[i]];o.push(ks[i].slice(0,48)+" n="+e.n+" ms="+e.ms+" max="+e.max)}console.log("[RXN] t="+(Date.now()-A.t0)+" n="+A.n+" ms="+A.ms+" uniq="+ks.length+" | "+o.join(" || "))}function W(f,r){if(typeof f!=="function")return f;var k=K(f,r);return function(v){var t=Date.now(),x;function R(d){A.n++;A.ms+=d;var e=A.by[k]||(A.by[k]={n:0,ms:0,max:0});e.n++;e.ms+=d;if(d>e.max)e.max=d;if(A.n%500===0)D()}try{x=f.apply(this,arguments)}catch(e){R(Date.now()-t);throw e}R(Date.now()-t);return x}}P.prototype.then=function(a,b){return O.call(this,W(a,false),W(b,true))};P.prototype.__rxn=1;console.log("[RXN] installed")})();)RXN";
+        out = std::string(rxPre) + out;
+        mpHit("RXN");
+    }
+    /* MARIO_BLDGPH (temp): split the 10.1 s that ONE .then handler costs before
+     * the first picture. MARIO_RXNATTR named it - F:function(){var t=e.T6t(
+     * i,a,o,s,u,f,c,l);...} n=20 ms=10108 max=1250, i.e. 10.1 s of the 12.1 s
+     * of .then-visible reaction time in 0..content_ms, and it runs BEFORE
+     * content_ms, so it is on the critical path.
+     *
+     * T6t is FlyDataDecodeBuildingTask's decode step:
+     *   A6t  per nebula building tile: UnzipAndDecodeTiles -> handlerTile ->
+     *        createLineBucket / createFillBucket / createFillExtrusionBucket
+     *        -> Util.pW / Util.SD
+     *   S6t  prunes the decoded buckets against the style parser
+     * The split decides what a native kernel would have to replace, so every
+     * sub-call gets a timer. Util.pW / Util.SD are METHOD calls, so the
+     * receiver is passed explicitly - apply(undefined) would silently change
+     * `this`. Log-only: return values, argument lists and call order are
+     * unchanged, and a throwing callee is counted and rethrown (try/catch, not
+     * try/finally - mario skips finally when a throw leaves the try). */
+    if(getenv("MARIO_BLDGPH") != nullptr) {
+        const char* phPre = R"PHP(var __ewebPh={},__ewebPhN=0;function __ewebAcc(k,d){var e=__ewebPh[k]||(__ewebPh[k]={n:0,ms:0,max:0});e.n++;e.ms+=d;if(d>e.max)e.max=d}function __ewebW(k,f,r){var a=[],i=3;for(;i<arguments.length;i++)a.push(arguments[i]);var t=Date.now(),x;try{x=f.apply(r,a)}catch(e){__ewebAcc(k,Date.now()-t);throw e}__ewebAcc(k,Date.now()-t);return x}function __ewebDump(){if(__ewebPhN!==1&&__ewebPhN%4)return;var ks=Object.keys(__ewebPh).sort(function(a,b){return __ewebPh[b].ms-__ewebPh[a].ms}),o=[];for(var i=0;i<ks.length;i++){var e=__ewebPh[ks[i]];o.push(ks[i]+" n="+e.n+" ms="+e.ms+" max="+e.max)}console.log("[PH] t="+Date.now()+" calls="+__ewebPhN+" | "+o.join(" || "))})PHP";
+        out = std::string(phPre) + out;
+        auto phRep = [&](const char* find, const char* repl, const char* tag, bool all) {
+            size_t pos = out.find(find);
+            if(pos == std::string::npos) { fprintf(stderr, "[modpatch] miss %s\n", tag); return; }
+            while(pos != std::string::npos) {
+                out.replace(pos, strlen(find), repl);
+                if(!all) break;
+                pos = out.find(find, pos + strlen(repl));
+            }
+            mpHit(tag);
+        };
+        phRep("t.prototype.T6t=function(t,e,r,n,i,a,o,s){return t=this.A6t(t,e,r,n,i,a,o),this.S6t(t,s)}",
+              "t.prototype.T6t=function(t,e,r,n,i,a,o,s){var __a=Date.now(),__t=this.A6t(t,e,r,n,i,a,o),__b=Date.now(),__r=this.S6t(__t,s),__c=Date.now();__ewebAcc(\"A6t\",__b-__a);__ewebAcc(\"S6t\",__c-__b);__ewebAcc(\"T6t\",__c-__a);__ewebPhN++;__ewebDump();if(window.__ewebT6Log)window.__ewebT6Log(__c-__a,__b-__a,__c-__b);return __r}",
+              "PH_T6T", false);
+        phRep("var i,n=UnzipAndDecodeTiles(t);",
+              "var i,n=__ewebW(\"UNZIP\",UnzipAndDecodeTiles,null,t);", "PH_UNZIP", false);
+        phRep("r=handlerTile(t,a,e,c.data.w6t,c.data.languageCode)",
+              "r=__ewebW(\"HT\",handlerTile,null,t,a,e,c.data.w6t,c.data.languageCode)", "PH_HT", false);
+        phRep("createLineBucket(e)",
+              "__ewebW(\"LB\",createLineBucket,null,e)", "PH_LB", false);
+        phRep("createFillBucket(e,o,s,u)",
+              "__ewebW(\"FB\",createFillBucket,null,e,o,s,u)", "PH_FB", false);
+        phRep("createFillExtrusionBucket(e,f)",
+              "__ewebW(\"FEB\",createFillExtrusionBucket,null,e,f)", "PH_FEB", false);
+        phRep("t.t=null==r?void 0:r.kti,Util.pW(t.t)",
+              "t.t=null==r?void 0:r.kti,__ewebW(\"PW\",Util.pW,Util,t.t)", "PH_PW", false);
+        /* Two call sites - the building path and the label path - both folded
+         * into one SD bucket; the label path's whole handler is only 494 ms, so
+         * it cannot hide the building split. */
+        phRep("t=Util.SD(r)", "t=__ewebW(\"SD\",Util.SD,Util,r)", "PH_SD", true);
+        phRep("r=handlerTile(t,a,e,o.data.w6t,o.data.x6t.params.languageCode)",
+              "r=__ewebW(\"HTL\",handlerTile,null,t,a,e,o.data.w6t,o.data.x6t.params.languageCode)", "PH_HTL", false);
+        /* MARIO_HTSPLIT (temp, rides on BLDGPH): HT (handlerTile) is ~1.6 s of
+         * the post-FB T6t. It is a dispatcher over four per-layer handlers,
+         * each running a per-vertex coord chain (tileInnerCoord2LngLat ->
+         * projection.project -> local-center subtract) plus rich-object
+         * construction. The split decides the native cut surface: whole
+         * handlers vs a batched coord-transform kernel. Per-LAYER calls, so
+         * the __ewebW Date.now overhead is negligible (unlike per-vertex). */
+        if(getenv("MARIO_HTSPLIT") != nullptr) {
+            phRep("r=handlerTilePolygon(o.d[t],l)",
+                  "r=__ewebW(\"HTP\",handlerTilePolygon,null,o.d[t],l)", "HT_P", false);
+            phRep("var e=handlerTileBuilding(o.d[t],l)",
+                  "var e=__ewebW(\"HTB\",handlerTileBuilding,null,o.d[t],l)", "HT_B", false);
+            phRep("var r=handlerTileRoadLines(o.d[t],l,o.d.tile_region,s,u)",
+                  "var r=__ewebW(\"HTR\",handlerTileRoadLines,null,o.d[t],l,o.d.tile_region,s,u)", "HT_R", false);
+            phRep("i=handlerTilePoints(o.d[t],l)",
+                  "i=__ewebW(\"HTS\",handlerTilePoints,null,o.d[t],l)", "HT_S", false);
+        }
+        /* MARIO_LBSPLIT (temp, rides on BLDGPH): LB is the largest single
+         * decode item (~3.7 s of T6t's ~9.6 s on replay). createLineBucket's
+         * body is a per-road loop whose cost is either r.$c.hb (PolylineBucket
+         * polyline tessellation, per-vertex IM/DI emission) or n.add
+         * (NebulaSegements.add). The split decides the native kernel's cut
+         * surface; LB - (LBhb + LBadd) is the loop/setup residue. Both are
+         * METHOD calls, so the receiver is passed explicitly. */
+        if(getenv("MARIO_LBSPLIT") != nullptr) {
+            phRep("u=r.$c.hb(u,{X_:\"butt\"===s.lineCap?0:.9,lineCap:s.lineCap,lineJoin:\"auto\"})",
+                  "u=__ewebW(\"LBhb\",r.$c.hb,r.$c,u,{X_:\"butt\"===s.lineCap?0:.9,lineCap:s.lineCap,lineJoin:\"auto\"})",
+                  "LB_HB", false);
+            phRep("0<f&&(n.add(s.Fp,s.Ep,f,s.minZoom,s.maxZoom),s.distance=u)",
+                  "0<f&&(__ewebW(\"LBadd\",n.add,n,s.Fp,s.Ep,f,s.minZoom,s.maxZoom),s.distance=u)",
+                  "LB_ADD", false);
+        }
+        /* MARIO_FBSPLIT (temp, rides on BLDGPH): FB (createFillBucket) is the
+         * largest T6t item once LB went native. Its body calls CoreFillBucket.Nx
+         * (FLAT coord array -> earcut triangulation + Qx.kb/_b.kb append loops,
+         * returns an index COUNT) plus Ew edge appends and the per-edge clipping
+         * loop. NOTE: the bundle has a SECOND, unrelated l.prototype.Nx (pair
+         * arrays, IM emission, returns {Iw,distance}) - it is NOT this hot path
+         * (nxkdbg1: zero calls). Split decides the native cut surface. */
+        if(getenv("MARIO_FBSPLIT") != nullptr) {
+            phRep("0<(P=n.Dc.Nx(w))&&i.add",
+                  "0<(P=__ewebW(\"FBnxR\",n.Dc.Nx,n.Dc,w))&&i.add", "FB_NXR", false);
+            phRep("0<(P=n.FD.Nx(w))&&i.add",
+                  "0<(P=__ewebW(\"FBnxB\",n.FD.Nx,n.FD,w))&&i.add", "FB_NXB", false);
+            phRep("0<(P=n.Dc.Ew(I))&&n.Fc.add",
+                  "0<(P=__ewebW(\"FBEw\",n.Dc.Ew,n.Dc,I))&&n.Fc.add", "FB_EW", true);
+        }
+        /* MARIO_FBSPLIT2 (temp, rides on BLDGPH): the hot Nx is CoreFillBucket's
+         * earcut variant (flat coords -> earcut_1 -> Qx.kb/_b.kb append loops),
+         * NOT the pair-array IM variant the first NX cut wrongly targeted
+         * (nxkdbg1: zero calls). FBnxR 2376 ms splits into earcut vs the two
+         * interpreted kb loops: FBEC measures earcut alone, FBNxT the whole Nx;
+         * loops+return = FBNxT - FBEC. Historical native earcut measured 0
+         * speedup, so if the loops dominate, the cut surface is a whole-Nx
+         * kernel writing Qx.UI/_b.Mb directly, not earcut alone. */
+        if(getenv("MARIO_FBSPLIT2") != nullptr) {
+            phRep("i=earcut_1(t,e),a=0,o=i.length",
+                  "i=__ewebW(\"FBEC\",earcut_1,null,t,e),a=0,o=i.length", "FB_EC", false);
+            phRep("0<(P=n.Dc.Nx(w))&&i.add",
+                  "0<(P=__ewebW(\"FBNxT\",n.Dc.Nx,n.Dc,w))&&i.add", "FB_NXT", false);
+        }
+        /* MARIO_BLDGPH_EACH (temp, rides on BLDGPH): [PH] is a RUNNING aggregate
+         * dumped every 4th T6t, so it cannot say whether a given decode ran
+         * before or after the first picture - and "the 10 s is on the critical
+         * path" was inferred from an aggregate, not measured. One line per T6t
+         * with a wall-clock stamp lets the total be cut at content_ms. */
+        if(getenv("MARIO_BLDGPH_EACH") != nullptr) {
+            const char* eachPre = R"EACH(window.__ewebT6Log=function(d,a,s){console.log("[T6] t="+Date.now()+" d="+d+" a6t="+a+" s6t="+s)};)EACH";
+            out = std::string(eachPre) + out;
+            mpHit("BLDGPH_EACH");
+        }
+    }
+    /* MARIO_INFGATE / MARIO_NOINFLATE (temp gate, then permanent): the tile
+     * packet inflate inside UnzipAndDecodeTiles is pako.Nni - JS RFC1951 over
+     * every nebula packet, ~2.2 s of the ~10 s pre-picture decode (BLDGPH UNZIP
+     * bucket also holds decodeTiles, so the gate's nat=/js= split is what keys
+     * the inflate share). __ewebInflate (js_web.c, native zlib) replaces it.
+     * Default native-first with a null fallback to pako; MARIO_NOINFLATE=1 is
+     * the kill switch (pure pako, byte-identical to the pre-patch script) and
+     * MARIO_INFGATE=1 runs BOTH paths, diffs every byte via __ewebEq and uses
+     * the native result only on identity. Kept only while two independent gate
+     * runs are green AND the A/B end frames stay byte-identical; any mismatch
+     * flips the default back to infA. Anchor is the pako call site, NOT the
+     * UNZIP wrapper, so BLDGPH and this patch compose. */
+    {
+        const char* infA = "var u=pako.Nni(s),f=decodeTiles(new Uint8Array(u));";
+        const char* infGate = "var u=null,__t0=Date.now();if(typeof __ewebInflate===\"function\")u=__ewebInflate(s);var __t1=Date.now(),__j=pako.Nni(s),__t2=Date.now(),__ok=(u!==null&&typeof __ewebEq===\"function\"&&__ewebEq(u,__j)===1);console.log(\"[INF] ok=\"+(__ok?1:0)+\" nat=\"+(__t1-__t0)+\" js=\"+(__t2-__t1)+\" n=\"+__j.length);if(!__ok)u=__j;var f=decodeTiles(new Uint8Array(u));";
+        const char* infNat = "var u=(typeof __ewebInflate===\"function\"?__ewebInflate(s):null);if(u==null)u=pako.Nni(s);var f=decodeTiles(new Uint8Array(u));";
+        const char* infUse = infA;
+        const char* infTag = "INF_OFF";
+        if(getenv("MARIO_INFGATE") != nullptr) { infUse = infGate; infTag = "INFGATE"; }
+        else if(getenv("MARIO_NOINFLATE") == nullptr) { infUse = infNat; infTag = "INFNAT"; }
+        size_t ip = out.find(infA);
+        if(ip != std::string::npos) { out.replace(ip, strlen(infA), infUse); mpHit(infTag); }
+        else if(getenv("MARIO_INFGATE") != nullptr || getenv("MARIO_NOINFLATE") == nullptr)
+            fprintf(stderr, "[modpatch] miss INF\n");
+    }
+    /* MARIO_LBGATE / MARIO_NOLB (temp gate, then permanent): PolylineBucket.hb
+     * polyline tessellation is 3709 ms of LB's 3987 ms (MARIO_LBSPLIT, 16499
+     * calls, max 44 ms) - 93% of the largest single pre-picture decode item.
+     * __ewebLB (js_web.c) runs the whole hb/IM/SM/CM/DI chain on double
+     * scratch (the bundle's ARRAY_TYPE is Float64Array) and writes vertices/
+     * indices straight into _b.Mb / Qx.UI when capacity suffices; NULL refuses
+     * (shape/capacity) and the wrapper falls back to the renamed original
+     * __hbOrig. The hb prologue stays in JS (distance$1 reset, opts defaults,
+     * "auto"->"miter" mutation, lineJoin/lineCap module globals) so every side
+     * effect is unchanged. MARIO_LBGATE=1 dual-runs a fresh PolylineBucket
+     * through __hbOrig and diffs Mb/UI bytes + distance/Iw/e1/e2/e3 before
+     * accepting the native result; MARIO_NOLB=1 is the kill switch (no patch,
+     * byte-identical to the pre-patch script). Anchors verified count=1. */
+    if(getenv("MARIO_NOLB") == nullptr) {
+        const char* lbA = "l.prototype.hb=function(t,e){if(t.length<4)";
+        const char* lbB = "return{Iw:3*(this.Qx.length-n),distance:distance$1}},l.prototype.g0=function";
+        /* lbB consumes the original hb's return statement AND its closing
+         * brace; the replacement must restore both before opening the wrapper,
+         * otherwise __hbOrig stays unclosed and swallows the rest of the
+         * bundle (compile error ~200 KB later, col 444645 - lbgate1). */
+        const char* lbRet = "return{Iw:3*(this.Qx.length-n),distance:distance$1}},";
+        /* __r!=null (LOOSE): a refusing kernel returns C NULL, which the
+         * bridge delivers as undefined, not null - `__r!==null` let undefined
+         * into the accept branch and every tile decode died on .Iw of
+         * undefined (lbtdbg1). Same convention as the inflate wrapper.
+         * Pre-grow via the bucket's OWN resize (gM rebuilds arrayBuffer and
+         * every view): the kernel refuses when capacity is short, and with
+         * DEFAULT_CAPACITY=128 that was EVERY call (lbdiag2: len=14 needs
+         * 7*80+8=568 > 128). Worst-case bound matches the kernel exactly.
+         * resize(need) also SETS length=need, so the true lengths are saved
+         * and restored before the kernel appends at L/M.
+         * Snapshots use +0 (arithmetic copy): mario member->var assignment
+         * SHARES the numeric box, and the kernel's var_set_int64 releases the
+         * old box then nbox_alloc LIFO-pops the SAME box back with the new
+         * value - a bare `__L=this._b.length` read the POST-kernel length at
+         * gate time (lbgate12 B=36/18), making f3..f5 false and f6/f7 compare
+         * zero bytes (vacuous pass). +0 builds a fresh box, breaking alias. */
+        const char* lbHead = R"LB(l.prototype.hb=function(t,e){if(t.length<4)return{Iw:0,distance:0};distance$1=0;e=void 0===e?{X_:1,lineJoin:"miter",lineCap:"butt"}:e;"auto"===e.lineJoin&&(e.lineJoin="miter");lineJoin=e.lineJoin;lineCap=e.lineCap||"butt";var __vn=(t.length>>1)*80+8,__in=__vn*3,__L=this._b.length+0,__M=this.Qx.length+0,__e1=this.e1+0,__e2=this.e2+0,__e3=this.e3+0;if(this._b.yM<__L+__vn)this._b.resize(__L+__vn);if(this.Qx.yM<__M+__in)this.Qx.resize(__M+__in);this._b.length=__L;this.Qx.length=__M;var __r=null;if(typeof __ewebLB==="function")__r=__ewebLB(this,t,e.X_,lineCap,e.lineJoin);if(__r!=null){)LB";
+        /* Fresh reference bucket via this.constructor: the minified class name
+         * (l) is not a global, so `new PolylineBucket()` would ReferenceError.
+         * Counters live on self (NOT window): hb runs inside the map worker,
+         * where window is undefined - a window.* read there throws and the
+         * whole tile decode dies (lbgate2 TileDecodeError, zero [LB] lines).
+         * Diff the APPENDED region only: __ref starts empty while `this` may
+         * carry earlier segments, so whole-buffer __ewebEq failed EVERY call
+         * (lbgate5). e1/e2/e3 are ABSOLUTE last-trio indices: compare against
+         * __ref plus the __L vertex base (deltas are NOT base-invariant - the
+         * entry trio differs, lbgate10). distance gets a 1e-9 relative
+         * tolerance: kernel sqrt vs bundle Math.hypot differ in the last ulp. */
+        const char* lbGate = R"LB(var __ref=new this.constructor(),__r1=__ref.e1,__r2=__ref.e2,__r3=__ref.e3,__jr=__ref.__hbOrig(t,e),__f1=Math.abs(__r.distance-__jr.distance)<=1e-9*Math.max(1,Math.abs(__jr.distance)),__f2=__r.Iw===__jr.Iw,__f3=this.e1==(__ref.e1+__L),__f4=this.e2==(__ref.e2+__L),__f5=this.e3==(__ref.e3+__L),__f6=typeof __ewebEqOff==="function"&&__ewebEqOff(this._b.Mb,__L*28,__ref._b.Mb,0,(this._b.length-__L)*28)===1,__f7v=typeof __ewebEqIdx==="function"?__ewebEqIdx(this.Qx.UI,__M*3,__ref.Qx.UI,0,(this.Qx.length-__M)*3,__L):-9,__f7=__f7v===1,__ok=__f1&&__f2&&__f3&&__f4&&__f5&&__f6&&__f7;self.__ewebLBN=(self.__ewebLBN||0)+1;if(!__ok){self.__ewebLBF=(self.__ewebLBF||0)+1;console.log("[LB] MISMATCH n="+self.__ewebLBN+" f="+((__f1?1:0)+(__f2?2:0)+(__f3?4:0)+(__f4?8:0)+(__f5?16:0)+(__f6?32:0)+(__f7?64:0))+" d="+__r.distance+"/"+__jr.distance+" iw="+__r.Iw+"/"+__jr.Iw+" e1="+this.e1+"/"+__ref.e1+" e0="+__e1+"/"+__r1+" L="+this._b.length+"/"+__ref._b.length+" ix="+__f7v+" M="+this.Qx.length+"/"+__ref.Qx.length+" B="+__L+"/"+__M);if(!self.__ewebLBDP){self.__ewebLBDP=1;var __va=[],__vb=[],__ia=[],__ib=[],__k;for(__k=0;__k<(this._b.length-__L)*7;__k++)__va.push(this._b.Mb[__L*7+__k]);for(__k=0;__k<__ref._b.length*7;__k++)__vb.push(__ref._b.Mb[__k]);for(__k=0;__k<(this.Qx.length-__M)*3;__k++)__ia.push(this.Qx.UI[__M*3+__k]);for(__k=0;__k<__ref.Qx.length*3;__k++)__ib.push(__ref.Qx.UI[__k]);console.log("[LBGDI] "+JSON.stringify({t:Array.prototype.slice.call(t),X_:e.X_,lj:e.lineJoin,lc:e.lineCap,L:__L,M:__M,va:__va,vb:__vb,ia:__ia,ib:__ib}))}this._b.length=__L;this.Qx.length=__M;this.e1=__e1;this.e2=__e2;this.e3=__e3;return this.__hbOrig(t,e)}if(self.__ewebLBN===1||self.__ewebLBN%500===0)console.log("[LB] ok n="+self.__ewebLBN+" fail="+(self.__ewebLBF||0));)LB";
+        const char* lbTail = R"LB(return __r}return this.__hbOrig(t,e)},l.prototype.g0=function)LB";
+        /* MARIO_LBDIAG (temp): the gate never logged once on lbgate2 while the
+         * worker threw TileDecodeError - count calls / NULL refusals / throws
+         * to tell "kernel never accepted" from "wrapper never ran". */
+        const char* lbDiagHead = R"LB(l.prototype.hb=function(t,e){self.__ewebLBC=(self.__ewebLBC||0)+1;if(t.length<4)return{Iw:0,distance:0};distance$1=0;e=void 0===e?{X_:1,lineJoin:"miter",lineCap:"butt"}:e;"auto"===e.lineJoin&&(e.lineJoin="miter");lineJoin=e.lineJoin;lineCap=e.lineCap||"butt";var __vn=(t.length>>1)*80+8,__in=__vn*3,__L=this._b.length+0,__M=this.Qx.length+0;if(this._b.yM<__L+__vn)this._b.resize(__L+__vn);if(this.Qx.yM<__M+__in)this.Qx.resize(__M+__in);this._b.length=__L;this.Qx.length=__M;var __r=null;try{if(typeof __ewebLB==="function")__r=__ewebLB(this,t,e.X_,lineCap,e.lineJoin)}catch(__le){self.__ewebLBE=(self.__ewebLBE||0)+1;if(self.__ewebLBE<4)console.log("[LBD] THROW "+__le);return this.__hbOrig(t,e)}if(__r==null){self.__ewebLBZ=(self.__ewebLBZ||0)+1;if(self.__ewebLBZ<4)console.log("[LBD] NULL n="+self.__ewebLBC+" len="+t.length+" yM="+this._b.yM+" L="+this._b.length+" L0="+__L+" M0="+__M);return this.__hbOrig(t,e)}self.__ewebLBA=(self.__ewebLBA||0)+1;if(self.__ewebLBA===1||self.__ewebLBA%500===0)console.log("[LBD] ok a="+self.__ewebLBA+" n="+self.__ewebLBC+" null="+(self.__ewebLBZ||0)+" throw="+(self.__ewebLBE||0));return __r},l.prototype.g0=function)LB";
+        size_t pa = out.find(lbA), pb = out.find(lbB);
+        if(pa != std::string::npos && pb != std::string::npos && pa < pb &&
+           out.find(lbA, pa + 1) == std::string::npos &&
+           out.find(lbB, pb + 1) == std::string::npos) {
+            out.replace(pa, strlen(lbA), "l.prototype.__hbOrig=function(t,e){if(t.length<4)");
+            pb = out.find(lbB);
+            std::string lbWrap = std::string(lbRet) +
+                ((getenv("MARIO_LBDIAG") != nullptr) ? lbDiagHead :
+                 (std::string(lbHead) +
+                  ((getenv("MARIO_LBGATE") != nullptr) ? lbGate : "") + lbTail));
+            out.replace(pb, strlen(lbB), lbWrap);
+            mpHit(getenv("MARIO_LBGATE") != nullptr ? "LBGATE" : "LBNAT");
+        } else {
+            fprintf(stderr, "[modpatch] miss LB\n");
+        }
+    }
+    /* MARIO_FBGATE / MARIO_NOFB (temp gate, then permanent): the HOT Nx is
+     * CoreFillBucket's earcut variant (flat coords -> earcut_1 -> Qx.kb/_b.kb
+     * loops, returns an index COUNT). FBSPLIT2: FBNxT 2110 ms / 6054 calls,
+     * FBEC (earcut alone) 1598 ms - earcut is 76%, the interpreted kb loops
+     * the rest. The first NX cut targeted the bundle's OTHER l.prototype.Nx
+     * (pair-array IM variant) which is never called on this path (nxkdbg1:
+     * zero [nxk]/[NX] lines) - removed. __ewebFillNx (js_web.c) runs a C port
+     * of the bundle's earcut (FP_CONTRACT OFF, ec_stress precedent) and writes
+     * Qx.UI / _b.Mb directly (FillArray stride 2 floats, NOT the line
+     * bucket's 7). NULL refuses and the wrapper falls back to __NxOrig's
+     * original loops. MARIO_FBGATE=1 dual-runs a fresh bucket through
+     * __NxOrig and diffs the appended bytes + count + uploaded before
+     * accepting; MARIO_NOFB=1 is the kill switch. Anchors count=1. */
+    if(getenv("MARIO_NOFB") == nullptr) {
+        const char* fbA = "t.prototype.Nx=function(t,e){if(t.length<6)return 0;";
+        const char* fbB = "return 0<(e=3*(this.Qx.length-r))&&(this.uploaded=!1),e}";
+        /* fbB consumes the whole return statement; fbRet restores it plus the
+         * member-separating comma that follows the closing brace in the
+         * object literal (fb1: without it, `}t.prototype.Nx` dies at col
+         * 257395 "lex got 'ID' expected ','"). */
+        const char* fbRet = "return 0<(e=3*(this.Qx.length-r))&&(this.uploaded=!1),e},";
+        /* Pre-grow via the bucket's OWN resize (gM rebuilds arrayBuffer and
+         * views); resize SETS length, so save/restore the true lengths. +0
+         * snapshots break the shared numeric-box alias (lbgate12 precedent).
+         * Bounds match the kernel: np verts, 3*np indices (earcut emits at
+         * most np-2 triangles). The kernel returns the raw index count; the
+         * uploaded flag stays in JS. fb3 lesson: the accept branch must stay
+         * OPEN here (like lbHead) - an early `return __r` before fbGate let
+         * every successful kernel call skip the gate entirely (fbgate1: zero
+         * [FB] lines while the page went blank, colored 4.4% vs 34.4%). */
+        const char* fbHead = R"FB(t.prototype.Nx=function(t,e){if(t.length<6)return 0;var __np=t.length>>1,__L=this._b.length+0,__M=this.Qx.length+0;if(this._b.yM<__L+__np)this._b.resize(__L+__np);if(this.Qx.yM<__M+__np*3)this.Qx.resize(__M+__np*3);this._b.length=__L;this.Qx.length=__M;var __r=null;if(typeof __ewebFillNx==="function")__r=__ewebFillNx(this,t,e);if(__r!=null){if(0<__r)this.uploaded=!1;)FB";
+        /* Gate protocol as LBGATE: fresh reference bucket via this.constructor
+         * (PolygonBucket ctor sets Qx/qM; CoreFillBucket alone would leave Qx
+         * undefined). Counters on self (worker has no window). Diff APPENDED
+         * region only; __ref starts empty while `this` may carry earlier
+         * rings (fbgate6 L=31/25 is exactly that baseline delta, NOT filtering
+         * - Nx appends EVERY coord, FillArray.kb has no dedup). f3 must use
+         * __ewebEqIdx with delta __L: UI holds ABSOLUTE vertex indices, so a
+         * raw-byte __ewebEqOff failed every non-empty bucket (fbgate6:
+         * MISMATCH 12610, f=11). uploaded: compare against the reference's
+         * post-call value. */
+        const char* fbGate = R"FB(var __ref=new this.constructor(),__jr=__ref.__NxOrig(t,e),__f1=__r===__jr,__f2=typeof __ewebEqOff==="function"&&__ewebEqOff(this._b.Mb,__L*8,__ref._b.Mb,0,(this._b.length-__L)*8)===1,__f3=typeof __ewebEqIdx==="function"&&__ewebEqIdx(this.Qx.UI,__M*3,__ref.Qx.UI,0,(this.Qx.length-__M)*3,__L)===1,__f4=(__r===0||this.uploaded===!1),__ok=__f1&&__f2&&__f3&&__f4;self.__ewebFBN=(self.__ewebFBN||0)+1;if(!__ok){self.__ewebFBF=(self.__ewebFBF||0)+1;var __fx="";if(self.__ewebFBF<=3){var __d=typeof __ewebDiffOff==="function"?__ewebDiffOff(this._b.Mb,__L*8,__ref._b.Mb,0,(this._b.length-__L)*8):0;if(__d<-1){var __fi=(-__d-2)>>2;__fx=" d="+__d+" v="+this._b.Mb[__L*2+__fi]+"/"+__ref._b.Mb[__fi]}else __fx=" d="+__d}console.log("[FB] MISMATCH n="+self.__ewebFBN+" f="+((__f1?1:0)+(__f2?2:0)+(__f3?4:0)+(__f4?8:0))+" c="+__r+"/"+__jr+" L="+this._b.length+"/"+__ref._b.length+" M="+this.Qx.length+"/"+__ref.Qx.length+__fx);this._b.length=__L;this.Qx.length=__M;for(var r=this.Qx.length,n=this._b.length,i=earcut_1(t,e),a=0,o=i.length;a<o;a+=3)this.Qx.kb(n+i[a],n+i[a+1],n+i[a+2]);for(a=0,o=t.length;a<o;a+=2)this._b.kb(t[a],t[a+1]);return 0<(e=3*(this.Qx.length-r))&&(this.uploaded=!1),e}if(self.__ewebFBN===1||self.__ewebFBN%500===0)console.log("[FB] ok n="+self.__ewebFBN+" fail="+(self.__ewebFBF||0));)FB";
+        /* fbB stops BEFORE the comma + Ew header (unlike lbB), so fbTail must
+         * NOT re-add them - the original `,t.prototype.Ew=function` stays in
+         * place (fb2: re-adding duplicated the Ew header, "lex got ','
+         * expected '('" at the destroy comma). The fallback loops live HERE,
+         * after the accept branch closes, so they run only on a NULL refusal
+         * (or never, when the gate accepts). */
+        const char* fbTail = R"FB(return __r}for(var r=this.Qx.length,n=this._b.length,i=earcut_1(t,e),a=0,o=i.length;a<o;a+=3)this.Qx.kb(n+i[a],n+i[a+1],n+i[a+2]);for(a=0,o=t.length;a<o;a+=2)this._b.kb(t[a],t[a+1]);return 0<(e=3*(this.Qx.length-r))&&(this.uploaded=!1),e})FB";
+        size_t pa = out.find(fbA), pb = out.find(fbB);
+        if(pa != std::string::npos && pb != std::string::npos && pa < pb &&
+           out.find(fbA, pa + 1) == std::string::npos &&
+           out.find(fbB, pb + 1) == std::string::npos) {
+            out.replace(pa, strlen(fbA), "t.prototype.__NxOrig=function(t,e){if(t.length<6)return 0;");
+            pb = out.find(fbB);
+            std::string fbWrap = std::string(fbRet) +
+                std::string(fbHead) +
+                ((getenv("MARIO_FBGATE") != nullptr) ? fbGate : "") + fbTail;
+            out.replace(pb, strlen(fbB), fbWrap);
+            mpHit(getenv("MARIO_FBGATE") != nullptr ? "FBGATE" : "FBNAT");
+        } else {
+            fprintf(stderr, "[modpatch] miss FB\n");
+        }
+    }
+    /* MARIO_HTGATE / MARIO_NOHTX (temp gate, then permanent): HTSPLIT measured
+     * HT's 1.8 s as HTP (polygon rings, 868 ms) + HTR (road lines, 865 ms),
+     * both running the SAME per-vertex coord chain in the interpreter:
+     * delta-accumulate -> tileInnerCoord2LngLat -> SphericalMercator.project
+     * -> (zoom>=13 ? -= lcs.center). __ewebHTX (js_web.c) batches the whole
+     * flat ring/line in one call (FP_CONTRACT OFF, bundle op order); object
+     * construction stays in JS. HTP pushes into a fresh e, HTR writes
+     * P.path[2i] - both pre-size the out array, the kernel refuses on short
+     * capacity. The original loops MUTATE the delta bases (n/i, L/$) while
+     * the kernel does not, so a gate refusal restores the entry bases before
+     * re-running the original loop. MARIO_HTGATE=1 dual-runs the original
+     * chain into a fresh reference array and compares every element;
+     * MARIO_NOHTX=1 is the kill switch. Anchors count=1. */
+    if(getenv("MARIO_NOHTX") == nullptr) {
+        const char* htpA = "for(var r=t.polygon,n=r[0],i=r[1],a=0;a<r.length/2;a++){var o=r[2*a],s=r[2*a+1],o=(0!==a&&(o+=n,s+=i),ori2localMct({x:n=o,y:i=s},f));e.push(o[0],o[1])}";
+        const char* htpOrig = "for(var r=t.polygon,n=r[0],i=r[1],a=0;a<r.length/2;a++){var o=r[2*a],s=r[2*a+1],o=(0!==a&&(o+=n,s+=i),ori2localMct({x:n=o,y:i=s},f));e.push(o[0],o[1])}";
+        const char* htpNat = "{var __hx=null;if(typeof __ewebHTX===\"function\"){e.length=t.polygon.length;__hx=__ewebHTX(f,f.resolution,t.polygon,e)}if(__hx==null){e.length=0;";
+        const char* htpGate = "{var __hr=null,__ok=!1;if(typeof __ewebHTX===\"function\"){e.length=t.polygon.length;__hr=__ewebHTX(f,f.resolution,t.polygon,e)}if(__hr!=null){var __ref=[],__n0=t.polygon[0],__i0=t.polygon[1];(function(){for(var r=t.polygon,n=__n0,i=__i0,a=0;a<r.length/2;a++){var o=r[2*a],s=r[2*a+1],o=(0!==a&&(o+=n,s+=i),ori2localMct({x:n=o,y:i=s},f));__ref.push(o[0],o[1])}})();__ok=e.length===__ref.length;if(__ok)for(var __k=0;__k<__ref.length;__k++)if(e[__k]!==__ref[__k]){__ok=!1;break}self.__ewebHTN=(self.__ewebHTN||0)+1;if(!__ok){self.__ewebHTF=(self.__ewebHTF||0)+1;if(self.__ewebHTF<=3){var __di=-1;for(var __q=0;__q<__ref.length;__q++)if(e[__q]!==__ref[__q]){__di=__q;break}console.log(\"[HT] MISMATCH n=\"+self.__ewebHTN+\" len=\"+e.length+\"/\"+__ref.length+\" i=\"+__di+\" v=\"+e[__di]+\"/\"+__ref[__di])}e.length=0}";
+        const char* htpTail = "if(self.__ewebHTN===1||self.__ewebHTN%500===0)console.log(\"[HT] ok n=\"+self.__ewebHTN+\" fail=\"+(self.__ewebHTF||0))}if(__hr==null||!__ok){e.length=0;";
+        /* htpGate opens TWO braces (outer block + if(__hr!=null)); htpTail
+         * closes the if and opens the fallback, so the gate replacement must
+         * end with TWO closing braces (outer block last). htrGate opens only
+         * one (no outer block needed - its anchor sits inside if(k){}). */
+        const char* htrA = "for(var L=k[0],$=k[1],_=0;_<k.length/2;_++){var N=k[2*_],F=k[2*_+1],N=(0!==_&&(N+=L,F+=$),L=N,$=F,tileInnerCoord2LngLat(e.tileCoord,d,N,F)),N=e.projection.project(N[0],N[1]);LocalZoom<=g&&(N[0]-=p[0],N[1]-=p[1]),P.path[2*_]=N[0],P.path[2*_+1]=N[1]}";
+        const char* htrNat = "var __hx=null;if(typeof __ewebHTX===\"function\"){P.path.length=k.length;__hx=__ewebHTX(e,d,k,P.path)}if(__hx==null){";
+        const char* htrGate = "var __hr=null,__ok=!1;if(typeof __ewebHTX===\"function\"){P.path.length=k.length;__hr=__ewebHTX(e,d,k,P.path)}if(__hr!=null){var __ref=[],__L0=k[0],__$0=k[1];(function(){for(var L=__L0,$=__$0,_=0;_<k.length/2;_++){var N=k[2*_],F=k[2*_+1],N=(0!==_&&(N+=L,F+=$),L=N,$=F,tileInnerCoord2LngLat(e.tileCoord,d,N,F)),N=e.projection.project(N[0],N[1]);LocalZoom<=g&&(N[0]-=p[0],N[1]-=p[1]),__ref.push(N[0],N[1])}})();__ok=P.path.length===__ref.length;if(__ok)for(var __k=0;__k<__ref.length;__k++)if(P.path[__k]!==__ref[__k]){__ok=!1;break}self.__ewebHTN=(self.__ewebHTN||0)+1;if(!__ok){self.__ewebHTF=(self.__ewebHTF||0)+1;if(self.__ewebHTF<=3){var __di=-1;for(var __q=0;__q<__ref.length;__q++)if(P.path[__q]!==__ref[__q]){__di=__q;break}console.log(\"[HT] MISMATCH n=\"+self.__ewebHTN+\" len=\"+P.path.length+\"/\"+__ref.length+\" i=\"+__di+\" v=\"+P.path[__di]+\"/\"+__ref[__di])}}";
+        const char* htrTail = "if(self.__ewebHTN===1||self.__ewebHTN%500===0)console.log(\"[HT] ok n=\"+self.__ewebHTN+\" fail=\"+(self.__ewebHTF||0))}if(__hr==null||!__ok){";
+        int hgate = getenv("MARIO_HTGATE") != nullptr;
+        /* Order matters: gate ends INSIDE if(__hr!=null) (after if(!__ok));
+         * tail emits the ok-log, closes if(__hr!=null) and OPENS the fallback;
+         * the orig loop must run INSIDE that fallback (gate-accept must NOT
+         * re-run it - HTP push would double the ring). Closers: HTP needs two
+         * (fallback + outer block), HTR one (fallback only). */
+        std::string htpRep = std::string(hgate ? htpGate : htpNat) + (hgate ? htpTail : "") + htpOrig + "}}";
+        std::string htrRep = std::string(hgate ? htrGate : htrNat) + (hgate ? htrTail : "") + htrA + "}";
+        size_t hp = out.find(htpA), hr = out.find(htrA);
+        if(hp != std::string::npos && hr != std::string::npos &&
+           out.find(htpA, hp + 1) == std::string::npos &&
+           out.find(htrA, hr + 1) == std::string::npos) {
+            out.replace(hp, strlen(htpA), htpRep);
+            hr = out.find(htrA);
+            out.replace(hr, strlen(htrA), htrRep);
+            mpHit(hgate ? "HTGATE" : "HTNAT");
+        } else {
+            fprintf(stderr, "[modpatch] miss HTX\n");
+        }
+    }
+    /* MARIO_BLDGDEFER (temp): does the nebula 3D-building decode gate the first
+     * screen? MARIO_BLDGPH measured it: 16 of the 20 T6t calls run inside
+     * 10.2 s..23.2 s, i.e. entirely BEFORE content_ms, and cost 7777 ms
+     * (LB 3241 / FB 1706 / HT 1507 / UNZIP 1166 / S6t 153) - 28% of the 28.1 s
+     * first screen, in a micro lane that is saturated in every poll.
+     *
+     * The page itself already defers the decode by one tick (`delay(10)`), so
+     * the ordering is a rendering-priority decision, not a correctness one:
+     * the raster tiles and the labels do not read the building buckets. This
+     * gate holds the decode until either N animation frames have been produced
+     * (the engine fires rAF once per poll, so N frames == N polls of map
+     * rendering) or a wall-clock cap expires, whichever comes first; the cap
+     * is the safety net if rAF never fires. Buildings still decode, just after
+     * the map has had its frames.
+     *
+     * Both knobs come from the environment and are baked into the injected
+     * source, so one binary covers the whole sweep. Log-only apart from the
+     * ordering: the promise chain, the decode body and the resolved value are
+     * unchanged. Default OFF - nothing is reordered unless the env is set. */
+    if(getenv("MARIO_BLDGDEFER") != nullptr) {
+        int bN = 4, bCap = 30000;
+        if(const char* s = getenv("MARIO_BLDGDEFER_N")) bN = atoi(s);
+        if(const char* s = getenv("MARIO_BLDGDEFER_CAP")) bCap = atoi(s);
+        if(bN < 1) bN = 1;
+        if(bCap < 0) bCap = 0;
+        char bPre[1024];
+        snprintf(bPre, sizeof(bPre),
+            "var __ewebBldgOpen=0,__ewebBldgRaf=0,__ewebBldgPend=0,__ewebBldgT0=Date.now(),"
+            "__ewebBldgN=%d,__ewebBldgCap=%d;"
+            "function __ewebBldgGate(){"
+            "if(__ewebBldgOpen)return Promise.resolve();"
+            "__ewebBldgPend++;"
+            "if(__ewebBldgPend===1)console.log(\"[BLDG] armed n=\"+__ewebBldgN+\" cap=\"+__ewebBldgCap);"
+            "return new Promise(function(res){function step(){"
+            "__ewebBldgRaf++;var el=Date.now()-__ewebBldgT0;"
+            "if(__ewebBldgRaf>=__ewebBldgN||el>=__ewebBldgCap){"
+            "__ewebBldgOpen=1;"
+            "console.log(\"[BLDG] open raf=\"+__ewebBldgRaf+\" t=\"+el+\" pend=\"+__ewebBldgPend);"
+            "res();return}"
+            "requestAnimationFrame(step)}"
+            "requestAnimationFrame(step)})}",
+            bN, bCap);
+        out = std::string(bPre) + out;
+        const char* bFind = "delay(10).then(function(){var t=e.T6t(i,a,o,s,u,f,c,l);return e.status=exports.b6t.finish,{data:t,err:undefined}})";
+        const char* bRepl = "__ewebBldgGate().then(function(){var t=e.T6t(i,a,o,s,u,f,c,l);return e.status=exports.b6t.finish,{data:t,err:undefined}})";
+        size_t bp = out.find(bFind);
+        if(bp != std::string::npos) { out.replace(bp, strlen(bFind), bRepl); mpHit("BLDGDEFER"); }
+        else fprintf(stderr, "[modpatch] miss BLDGDEFER\n");
+    }
+    /* MARIO_BLDGLANE (temp): the clean form of what MARIO_BLDGDEFER actually
+     * proved. The N=4 arm cut content_ms 28118 -> 22115 ms, but its gate opened
+     * after only 456 ms, so the win was NOT the deferral - and the CAP=20000 arm
+     * removed the deferral question entirely by never painting at all
+     * (content_ms=-1), which shows the nebula decode is a prerequisite of the
+     * first paint, not an optional extra.
+     *
+     * What the N=4 arm really changed is the LANE. Both decode tasks are
+     * written as `delay(10).then(decode)`, and `delay` is
+     * `new Promise(function(t){return setTimeout(t,e)})` - a MACRO timer. So
+     * 7.8-10.1 s of building decode sat in the macro lane, where it competes
+     * with the map's own macrotasks and pushes the promise reactions that carry
+     * the raster tiles a whole poll later. Moving the same work into the micro
+     * lane (Promise.resolve().then) lets it drain inside the microtask
+     * checkpoint that already runs in every poll.
+     *
+     * This arm is that one-line change and nothing else - no gate, no injected
+     * helper, no rAF. Both decode paths are switched (building T6t and label
+     * I6t); they are the only two `delay(` call sites in the bundle besides
+     * delay's own definition. Default OFF. */
+    if(getenv("MARIO_BLDGLANE") != nullptr) {
+        const char* lFind[2] = {
+            "delay(10).then(function(){var t=e.T6t(i,a,o,s,u,f,c,l);return e.status=exports.b6t.finish,{data:t,err:undefined}})",
+            "delay(10).then(function(){var t=e.I6t(i,s,a,o);return e.status=exports.b6t.finish,{data:t,err:undefined}})"
+        };
+        const char* lRepl[2] = {
+            "Promise.resolve().then(function(){var t=e.T6t(i,a,o,s,u,f,c,l);return e.status=exports.b6t.finish,{data:t,err:undefined}})",
+            "Promise.resolve().then(function(){var t=e.I6t(i,s,a,o);return e.status=exports.b6t.finish,{data:t,err:undefined}})"
+        };
+        const char* lTag[2] = { "BLDGLANE_B", "BLDGLANE_L" };
+        for(int i = 0; i < 2; i++) {
+            size_t lp = out.find(lFind[i]);
+            if(lp != std::string::npos) { out.replace(lp, strlen(lFind[i]), lRepl[i]); mpHit(lTag[i]); }
+            else fprintf(stderr, "[modpatch] miss %s\n", lTag[i]);
+        }
+    }
+    /* EWEB_SDFCHAIN: instrument the four points of the main-thread label glyph
+     * chain. [PGD] only sees its own entry, and it reports inf=0 (or inf=487
+     * with hit=0) without saying which link broke. The chain is:
+     *   Jn.prototype.pG      -> jQ.list().start("LangSDF",i).then("SDFCombine")
+     *   Hn.prototype.play    -> LangSDFTask, calls TinySDF.Ce per char
+     *   Ps.prototype.play    -> SDFCombineTask, one putImageData per glyph
+     *   U0 callback          -> n.Ju(i) writes SDFManager.info
+     * Each anchor logs entry only, bounded to 20 lines, and changes no
+     * behaviour. Log-only: no DOM writes, no argument changes. */
+    if(getenv("EWEB_SDFCHAIN") != nullptr) {
+        auto chainPatch = [&out](const char* find, const char* repl, const char* tag) {
+            size_t pos = out.find(find);
+            if(pos == std::string::npos) {
+                fprintf(stderr, "[modpatch] SDFCHAIN miss %s\n", tag);
+                return;
+            }
+            out.replace(pos, strlen(find), repl);
+            fprintf(stderr, "[modpatch] SDFCHAIN applied %s\n", tag);
+        };
+        chainPatch("Jn.prototype.Ju=function(t){for(var i={},n=0,s=t;n<s.length;n++){var e=s[n],r=e.range,o=e.pos,h=this.info;",
+                   "Jn.prototype.Ju=function(t){window.__juN=(window.__juN||0)+1;if(window.__juN<20)console.log('[JU] n='+window.__juN+' len='+(t&&t.length)+' r0='+(t&&t[0]?t[0].range:'-')+' r1='+(t&&t[1]?t[1].range:'-')+' infoBefore='+Object.keys(this.info||{}).length);for(var i={},n=0,s=t;n<s.length;n++){var e=s[n],r=e.range,o=e.pos,h=this.info;",
+                   "JU");
+        chainPatch(".then(\"SDFCombine\").U0(function(t){var i=t.data;t.err||(n.Ju(i),",
+                   ".then(\"SDFCombine\").U0(function(t){var i=t.data;(function(){window.__scb=(window.__scb||0)+1;if(window.__scb<20)console.log('[SCB] n='+window.__scb+' err='+!!t.err+' len='+(i&&i.length)+' r0='+(i&&i[0]?i[0].range:'-')+' info='+Object.keys(n.info||{}).length+' keys='+Object.keys(t).join(',')+' hasData='+(i&&i[0]?('data' in i[0]):'-'))}).call(this),t.err||(n.Ju(i),",
+                   "SCB");
+        chainPatch("Ps.prototype.play=function(t){for(var i=t,n=Date.now();0<i&&this.offset!==this.mG.length;){",
+                   "Ps.prototype.play=function(t){window.__psN=(window.__psN||0)+1;if(window.__psN<20)console.log('[PS] n='+window.__psN+' budget='+t+' off='+this.offset+'/'+this.mG.length+' i0w='+(this.mG[0]&&this.mG[0].info?this.mG[0].info[7]:'-')+' i0h='+(this.mG[0]&&this.mG[0].info?this.mG[0].info[8]:'-')+' hasData='+(this.mG[0]?('data' in this.mG[0]):'-'));for(var i=t,n=Date.now();0<i&&this.offset!==this.mG.length;){",
+                   "PS");
+        /* PSG: the one fact still missing. v13 timed the whole 32x32 fill into
+         * the 4096x4096 atlas at 1.40 ms/glyph and v14 showed all 565
+         * __ewebSDF calls used size 32x32 with no null return, yet a 146-glyph
+         * SDFCombine batch produced exactly ONE putImageData.
+         * Rs.prototype.Rk is O(1) arithmetic, so the wall-clock budget is not
+         * the limit - the `0<r&&0<o` guard is. Count passes and skips; the
+         * repl adds two counters and changes no control flow.
+         * Deliberately ONE short anchor: the three-anchor PS2/PS3/PSE variant
+         * broke the page even with EWEB_SDFCHAIN unset (layout-sensitive; it
+         * recovered only when the whole block was compiled out). */
+        chainPatch("r=s.info[N.dY.iconWidth],o=s.info[N.dY.iconHeight];",
+                   "r=s.info[N.dY.iconWidth],o=s.info[N.dY.iconHeight];(r>0&&o>0?(window.__gP=(window.__gP||0)+1):(window.__gF=(window.__gF||0)+1));",
+                   "PSG");
+        chainPatch("Hn.prototype.play=function(t){for(var i=t,n=Date.now(),s=this.result;0<i&&this.offset<this.mG.length;){",
+                   "Hn.prototype.play=function(t){window.__hnN=(window.__hnN||0)+1;if(window.__hnN<20)console.log('[HN] n='+window.__hnN+' budget='+t+' off='+this.offset+'/'+this.mG.length+' m0='+this.mG[0]);for(var i=t,n=Date.now(),s=this.result;0<i&&this.offset<this.mG.length;){",
+                   "HN");
+    }
     /* EWEB_SEARCHDBG: trace the site's real RecommendPlugin without changing
      * its response, gates or DOM writes. The placeholder is a sibling label,
      * not the native input.placeholder attribute. */
@@ -2003,6 +2789,58 @@ static std::string jsScriptModPatch(const std::string& url, const std::string& i
         if(nC)
             fprintf(stderr, "[modpatch] CLASSIC CROOT=%d url=%s\n", nC, url.c_str());
     }
+    /* TEMP EWEB_ETDBG: the AWSC et_f interpreter's inner dispatch switch wedges
+     * in a case cycle; sample its state every 20000 iterations to name the
+     * stuck condition. */
+    if(getenv("EWEB_ETDBG") != nullptr &&
+       url.find("/AWSC/et/") != std::string::npos) {
+        const std::string etFind = "(function(){switch(";
+        size_t ep = out.find(etFind);
+        int en = 0;
+        while(ep != std::string::npos) {
+            size_t vs = ep + etFind.size();
+            size_t ve = vs;
+            while(ve < out.size() && (isalnum((unsigned char)out[ve]) || out[ve]=='_' || out[ve]=='$')) ve++;
+            std::string var = out.substr(vs, ve - vs);
+            if(!var.empty() && out[ve] == ')') {
+                std::string repl = "(function(){switch((window.__etn=(window.__etn||0)+1)>20000?"
+                    "(window.__etn=0,console.log('[ETDBG] " + var + "='+ " + var + ")," + var + "):" + var;
+                out.replace(ep, ve - ep, repl);
+                en++;
+                ep = out.find(etFind, ep + repl.size());
+            } else {
+                ep = out.find(etFind, vs);
+            }
+        }
+        fprintf(stderr, "[modpatch] ETDBG applied n=%d to %s\n", en, url.c_str());
+        /* TEMP EWEB_ETDBG: the real-JS chunk loop (fromCharCode.apply over a
+         * decrypted Uint8Array) is the wedged pc cluster; sample its progress
+         * vars to tell a frozen induction (semantics bug) from a huge n. */
+        const std::string lpFind = "for(var E=\"apply\";;){var R;if(i&&(t+=6e4),i=1,!(t<n))break;";
+        size_t lp = out.find(lpFind);
+        if(lp != std::string::npos) {
+            out.replace(lp, lpFind.size(),
+                "for(var E=\"apply\",__lc=0;;){var R;"
+                "if(++__lc%2000==0)try{console.log('[LOOPDBG] t='+t+' n='+n+' i='+i+' ol='+o.length)}catch(_){};"
+                "if(i&&(t+=6e4),i=1,!(t<n))break;");
+            fprintf(stderr, "[modpatch] LOOPDBG applied to %s\n", url.c_str());
+        }
+    }
+    /* TEMP EWEB_CPSDBG: j's outer CPS dispatch loop, independent of ETDBG's
+     * 154-point overhead. Sample the state id every 2000 transitions: a short
+     * repeating cycle = livelock, a moving id = slow-but-progressing compute. */
+    if(getenv("EWEB_CPSDBG") != nullptr &&
+       url.find("/AWSC/et/") != std::string::npos) {
+        const std::string cpsFind = "for(var Zc=94336;void 0!==Zc;){";
+        size_t cp = out.find(cpsFind);
+        if(cp != std::string::npos) {
+            out.replace(cp, cpsFind.size(),
+                "for(var Zc=94336,__cn=0,__ct=Date.now();void 0!==Zc;){"
+                "if(++__cn%2000==0)try{console.log('[CPSDBG] n='+__cn+' Zc='+Zc+"
+                "' c='+(63&Zc)+' es='+(63&(Zc>>6))+' rs='+(63&(Zc>>12))+' dt='+(Date.now()-__ct))}catch(_){};");
+            fprintf(stderr, "[modpatch] CPSDBG applied to %s\n", url.c_str());
+        }
+    }
     /* TEMP EWEB_TILEDBG: amap flydata decode forensics. The decode tasks'
      * ["catch"](function(t){return{data:null,err:t}}) swallows the real throw
      * into an err that the Actor serializer strips to {} on the main thread;
@@ -2023,7 +2861,9 @@ static std::string jsScriptModPatch(const std::string& url, const std::string& i
              "var t=i.play(Infinity);try{console.log('[TILEDBG] play type='+i.type+' isP='+(t instanceof Promise))}catch(_){};"
              "t instanceof Promise?"},
             {"var t=e.T6t(i,a,o,s,u,f,c,l);return e.status=exports.b6t.finish,{data:t,err:undefined}",
-             "var t=e.T6t(i,a,o,s,u,f,c,l);try{console.log('[TILEDBG] T6t done typeof='+typeof t)}catch(_){};"
+             "var t=e.T6t(i,a,o,s,u,f,c,l);try{console.log('[TILEDBG] T6t done typeof='+typeof t+"
+             "' patched='+(''+e.T6t).indexOf('preRet')+' zstash='+typeof self.__z67+' same='+(t===self.__z67)+"
+             "' href='+(''+location.href).slice(0,30))}catch(_){};"
              "return e.status=exports.b6t.finish,{data:t,err:undefined}"},
             {"toDecodeTileBuildingQueue.push({data:i",
              "console.log('[TILEDBG] bqueue push'),toDecodeTileBuildingQueue.push({data:i"},
@@ -2035,24 +2875,20 @@ static std::string jsScriptModPatch(const std::string& url, const std::string& i
              "this.Ww.emit(\"styleReady\"))"},
             {"prototype.updateMapStyle=function(i,t,e){",
              "prototype.updateMapStyle=function(i,t,e){try{console.log('[TILEDBG] updateMapStyle vt='+"
-             "(typeof t.value))}catch(_){};"},
+             "(typeof t.value)+' ver='+(t.value&&t.value.version)+' stk='+(new Error).stack.split('\\n').slice(2,5).join('|'))}catch(_){};"},
+            {"for(var i=t.styles,n=this.decodeStyleList(i),s=[],e=0;",
+             "for(var i=t.styles,n=this.decodeStyleList(i),s=(console.log('[TILEDBG] CZ in='+i.length+' out='+(n&&n.length)+' ver='+t.version),[]),e=0;"},
             {"o.DN.once(\"task:\"+i,function(t){o._6t=null,t.data.err?",
              "o.DN.once(\"task:\"+i,function(t){try{if(!t||t.data===undefined)console.log('[TILEDBG] listres UNDEF')}catch(_){};"
              "o._6t=null,t.data.err?"},
-            {"var t=e.T6t(i,a,o,s,u,f,c,l);try{console.log('[TILEDBG] T6t done typeof='+typeof t)}catch(_){};",
-             "var t=e.T6t(i,a,o,s,u,f,c,l);try{console.log('[TILEDBG] T6t done typeof='+typeof t)}catch(_){};"
-             "try{if(t===undefined){var ta=e.A6t(i,a,o,s,u,f,c);console.log('[TILEDBG] aloneA6t ret='+typeof ta);"
-             "var oe=e.A6t;e.A6t=function(){return [{ba:{}}]};"
-             "var t2=e.T6t(i,a,o,s,u,f,c,l);console.log('[TILEDBG] mockA6t ret='+typeof t2);e.A6t=oe;"
-             "var t3=e.S6t([{ba:{}}],l);console.log('[TILEDBG] directS6t ret='+typeof t3);"
-             "var t4=e.T6t(i,a,o,s,u,f,c,l);console.log('[TILEDBG] realAgain ret='+typeof t4)}}catch(_){};"},
             {"return isModernFetchSupported()?",
              "return (console.log('[TILEDBG] modern='+isModernFetchSupported()),isModernFetchSupported())?"},
             /* T6t split: is it the comma-return evaluation or S6t internals? */
             {"return t=this.A6t(t,e,r,n,i,a,o),this.S6t(t,s)",
              "t=this.A6t(t,e,r,n,i,a,o);var z=this.S6t(t,s);"
              "try{console.log('[TILEDBG] split A6t='+typeof t+' S6t='+typeof z)}catch(_){};"
-             "try{console.log('[TILEDBG] preRet z='+typeof z)}catch(_){};return z"},
+             "self.__z67=z;"
+             "try{console.log('[TILEDBG] preRet z='+typeof z+' href='+(''+location.href).slice(0,30))}catch(_){};return z"},
             {"return Browser.amapRunTime&&!Browser.amapRunTime[\"data-decode-end\"]&&(Browser.amapRunTime[\"data-decode-end\"]=(new Date).getTime()),{nebulaDatas:r,amapRunTime:Browser.amapRunTime}",
              "try{console.log('[TILEDBG] S6t ret n='+(r&&r.length))}catch(_){};"
              "return Browser.amapRunTime&&!Browser.amapRunTime[\"data-decode-end\"]&&(Browser.amapRunTime[\"data-decode-end\"]=(new Date).getTime()),{nebulaDatas:r,amapRunTime:Browser.amapRunTime}"},
@@ -2155,6 +2991,54 @@ static std::string jsScriptModPatch(const std::string& url, const std::string& i
             fprintf(stderr, "[clfdbg] guarded childLinkFn in %s\n", url.c_str());
         } else {
             fprintf(stderr, "[clfdbg] miss childLinkFn pattern in %s\n", url.c_str());
+        }
+    }
+    /* TEMP DIAG (EWEB_PDET): core-js force-installs its Promise/Set/Map
+     * polyfills when the native fails its feature detection; the polyfill
+     * Promise flushes ALL reactions synchronously inside ONE microtask (the
+     * 24 s monopoly that starves rAF/render) and its Set#has is the sample
+     * hot leaf. Sandwich the polyfills bundle with a replica of the core-js
+     * detection so the failing native check is named. Remove with probes. */
+    if(getenv("EWEB_PDET") != nullptr && url.find("polyfills-") != std::string::npos) {
+        const std::string pdPre = R"JS(window.__pdSnap={P:Promise,S:Set,M:Map};console.log("[PDET] pre Pstr="+Function.prototype.toString.call(Promise).slice(0,60));)JS";
+        const std::string pdPost = R"JS(console.log("[PDET] post P替换="+(Promise!==window.__pdSnap.P)+" S替换="+(Set!==window.__pdSnap.S)+" M替换="+(Map!==window.__pdSnap.M));try{var pdT=Function.prototype.toString.call(window.__pdSnap.P);console.log("[PDET] P nativecode="+/native code/.test(pdT));}catch(pdE){console.log("[PDET] P toString threw "+pdE);}try{var pdR=new window.__pdSnap.P(function(t){t(1)});var pdN=function(t){t(function(){},function(){})};pdR.constructor={};pdR.constructor[Symbol.species]=pdN;var pdRet=pdR.then(function(){});console.log("[PDET] P subclassing="+(pdRet instanceof pdN)+" retIsP="+(pdRet instanceof window.__pdSnap.P)+" retCtor="+(pdRet&&pdRet.constructor&&pdRet.constructor.name)+" species="+(typeof Symbol.species));}catch(pdE2){console.log("[PDET] P subclassing threw "+pdE2);}try{var pdS=new window.__pdSnap.S();console.log("[PDET] S entriesNext="+(typeof pdS.entries().next));}catch(pdE3){console.log("[PDET] S entries threw "+pdE3);}try{var pdS2=new window.__pdSnap.S();pdS2.add(-0);console.log("[PDET] S neg0has="+pdS2.has(-0));}catch(pdE4){console.log("[PDET] S neg0 threw "+pdE4);}try{var pdM=new window.__pdSnap.M();console.log("[PDET] M entriesNext="+(typeof pdM.entries().next));}catch(pdE5){console.log("[PDET] M entries threw "+pdE5);}try{console.log("[PDET] S iterable ctor="+(new window.__pdSnap.S([1,2]).size));}catch(pdE6){console.log("[PDET] S iterable threw "+pdE6);}console.log("[PDET] rejEvent="+(typeof PromiseRejectionEvent));)JS";
+        out = pdPre + out + pdPost;
+        fprintf(stderr, "[pdet] sandwiched polyfills bundle %s\n", url.c_str());
+    }
+    if(mpDbg) fprintf(stderr, "[modpatch] NEEDLES url=%s bytes=%zu hits=%s\n",
+                      url.c_str(), in.size(), mpHits.empty() ? "-" : mpHits.c_str());
+    /* EWEB_MODPATCH_DUMP=<dir>: write the PRE-patch body of every large script.
+     * The minified identifiers a dead anchor has to be re-matched against exist
+     * nowhere else, so without the bodies a dead anchor can only be guessed at.
+     * Only bodies >= 20 KB are dumped (the map engine bundle is one of them) and
+     * the count is capped so a 150-script page cannot fill the disk. */
+    if(const char* dumpDir = getenv("EWEB_MODPATCH_DUMP")) {
+        static int s_mpDumpN = 0;
+        if(dumpDir[0] != 0 && in.size() >= 20000 && s_mpDumpN < 40) {
+            std::string name;
+            for(size_t i = 0; i < url.size() && name.size() < 100; ++i) {
+                char c = url[i];
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+                name += ok ? c : '_';
+            }
+            char path[600];
+            snprintf(path, sizeof(path), "%s/%02d_%s.js", dumpDir, ++s_mpDumpN, name.c_str());
+            FILE* f = fopen(path, "wb");
+            if(f != nullptr) { fwrite(in.data(), 1, in.size(), f); fclose(f); }
+            fprintf(stderr, "[modpatch] DUMP %s bytes=%zu\n", path, in.size());
+        }
+    }
+    /* EWEB_MODPATCH_POSTDUMP=<dir> (temp): the POST-patch maps body, to locate
+     * a syntax error a rewrite introduced (col reported by the lexer is in
+     * post-patch coordinates). */
+    if(const char* pdDir = getenv("EWEB_MODPATCH_POSTDUMP")) {
+        if(pdDir[0] != 0 && url.find("webapi.amap.com/maps") != std::string::npos) {
+            char path[600];
+            snprintf(path, sizeof(path), "%s/maps_post.js", pdDir);
+            FILE* f = fopen(path, "wb");
+            if(f != nullptr) { fwrite(out.data(), 1, out.size(), f); fclose(f); }
+            fprintf(stderr, "[modpatch] POSTDUMP %s bytes=%zu\n", path, out.size());
         }
     }
     return out;
@@ -2267,12 +3151,14 @@ bool EWebEngine::runPageScripts()
             m_jsVm->dbg_tag = nullptr;
             m_jsCurScriptSrc = nullptr;
             m_jsCurScriptUrl.clear();
+            m_jsCurScriptIdx = -1;
             continue;
         }
         /* Attribute the run BEFORE jsVmEnter: its retry-budget check reads
          * m_jsCurScriptSrc to recognise a requeued second-chance body. */
         m_jsCurScriptSrc = &src;
         m_jsCurScriptUrl = (i < m_jsScriptSrcs.size()) ? m_jsScriptSrcs[i] : std::string();
+        m_jsCurScriptIdx = (int)i;
         /* TEMP DIAG: dump live script source for stack-column alignment. */
         {
             const char* dj = getenv("EWEB_DUMPJS");
@@ -2330,6 +3216,7 @@ bool EWebEngine::runPageScripts()
         bool terminated = jsVmExit();
         m_jsCurScriptSrc = nullptr;
         m_jsCurScriptUrl.clear();
+        m_jsCurScriptIdx = -1;
         if(getenv("EWEB_SCRIPTDBG") != NULL)
             fprintf(stderr, "[ewebview] jsdbg: pc_range script %d = [%u,%u)\n", (int)i,
                     (unsigned)jsBasePc, (unsigned)m_jsVm->bc.cindex);
@@ -2345,6 +3232,16 @@ bool EWebEngine::runPageScripts()
             (uint32_t)(ticMs() - run_start),
             (i < m_jsScriptSrcs.size() && !m_jsScriptSrcs[i].empty())
                 ? m_jsScriptSrcs[i].c_str() : "(inline)");
+        /* TEMP DIAG (EWEB_SCRIPTDBG): the same per-script cost, but env-gated so
+         * it works in a release build (EWEB_LOG needs -DEWEBVIEW_DEBUG). The
+         * absolute ticMs() is printed too, so the rows can be ordered into a
+         * boot timeline instead of only a per-script ranking. */
+        if(getenv("EWEB_SCRIPTDBG") != NULL)
+            fprintf(stderr, "[ewebview] jsdbg: sc=%d ran=%u ms at=%llu len=%u url=%.90s\n",
+                    (int)i, (uint32_t)(ticMs() - run_start),
+                    (unsigned long long)ticMs(), (unsigned)src.size(),
+                    (i < m_jsScriptSrcs.size() && !m_jsScriptSrcs[i].empty())
+                        ? m_jsScriptSrcs[i].c_str() : "(inline)");
         EWEB_LOG("[ewebview] js: script %d pc_range=[%u,%u)\n", (int)i,
             (unsigned)jsBasePc, (unsigned)m_jsVm->bc.cindex);
         /* The watchdog dropped this page's JS (three run-budget timeouts): stop
@@ -2425,6 +3322,18 @@ static bool jsIsAnalyticsUrl(const std::string& url) {
             return true;
     }
     return false;
+}
+
+/* Fetch-scheduling view of the two skip predicates above (taskPriorityFor in
+ * ewebview.cc). A body the run would skip or that only phones home must not
+ * compete for bandwidth with the render-critical chain: o.alicdn.com's edge
+ * serves this client at a ~670 KB/s AGGREGATE cap (verified: 6 parallel
+ * fetches of tbnav each drop to ~112 KB/s, curl shows the same), so the
+ * 405 KB traceSDK downloading alongside tbnav stretched the ordered queue's
+ * blocker from ~0.7 s to ~4.7 s. Demoted to kTaskPrioLow it fetches only once
+ * nothing render-useful is waiting. */
+bool jsUrlIsTelemetryBundle(const std::string& url) {
+    return jsIsAnalyticsUrl(url) || jsIsTelemetryUrl(url);
 }
 
 size_t EWebEngine::jsFindReadyPageScript() const
@@ -2692,6 +3601,29 @@ bool EWebEngine::runNextPageScript()
          * app bundle, lazy route chunks, all of it - so the page never paints.
          * Past the deadline skip the unresolvable slot exactly like a 404. */
         if(i < m_jsScriptDone.size() && !m_jsScriptDone[i]) {
+            /* FAST-SKIP: a slot the run would drop anyway (analytics always,
+             * telemetry while the skeleton paints - same predicate as the
+             * run-time skip below) must not park the ordered queue on its
+             * download: taobao's traceSDK is a 400 KB body that took ~4 s to
+             * arrive and was then skipped, stalling every app bundle behind
+             * it. Mark it done now; a late-landing fetch cannot refill a
+             * done slot (processResults), so the body is never re-run. */
+            std::string wurl = (i < m_jsScriptSrcs.size()) ? m_jsScriptSrcs[i] : std::string();
+            if(jsIsAnalyticsUrl(wurl) ||
+               (pageShowsSkeletonPlaceholder() && jsIsTelemetryUrl(wurl))) {
+                m_jsScriptDone[i] = 1;
+                if(i < m_jsScripts.size()) m_jsScripts[i].clear();
+                if(i < m_jsScriptRan.size()) m_jsScriptRan[i] = 1;
+                if(i == m_jsNextScript) m_jsNextScript++;
+                while(m_jsNextScript < m_jsScripts.size() &&
+                      m_jsNextScript < m_jsScriptRan.size() && m_jsScriptRan[m_jsNextScript])
+                    m_jsNextScript++;
+                if(getenv("EWEB_SCRIPTDBG") != NULL)
+                    fprintf(stderr, "[ewebview] jsdbg: post fastskip script %d (no fetch wait) url=%.80s\n",
+                            (int)i, wurl.c_str());
+                jsFireScriptElEvent(i, "load");
+                continue;
+            }
             if(m_jsScriptWaitSince == 0) m_jsScriptWaitSince = ticMs();
             if(getenv("EWEB_SCRIPTDBG") != NULL &&
                (ticMs() - m_jsScriptWaitSince) % 2000 < 50)
@@ -2784,6 +3716,7 @@ bool EWebEngine::runNextPageScript()
             m_jsVm->dbg_tag = nullptr;
             m_jsCurScriptSrc = nullptr;
             m_jsCurScriptUrl.clear();
+            m_jsCurScriptIdx = -1;
             m_jsProgressiveActive = false;
             continue;
         }
@@ -2791,6 +3724,7 @@ bool EWebEngine::runNextPageScript()
          * m_jsCurScriptSrc to recognise a requeued second-chance body. */
         m_jsCurScriptSrc = &src;
         m_jsCurScriptUrl = (i < m_jsScriptSrcs.size()) ? m_jsScriptSrcs[i] : std::string();
+        m_jsCurScriptIdx = (int)i;
         /* TEMP DIAG: dump live script source for stack-column alignment. */
         {
             const char* dj = getenv("EWEB_DUMPJS");
@@ -2850,6 +3784,7 @@ bool EWebEngine::runNextPageScript()
         bool terminated = jsVmExit();
         m_jsCurScriptSrc = nullptr;
         m_jsCurScriptUrl.clear();
+        m_jsCurScriptIdx = -1;
         if(getenv("EWEB_SCRIPTDBG") != NULL)
             fprintf(stderr, "[ewebview] jsdbg: pc_range script %d = [%u,%u)\n", (int)i,
                     (unsigned)jsBasePc, (unsigned)m_jsVm->bc.cindex);
@@ -3674,6 +4609,7 @@ int EWebEngine::jsPumpAwaitScript()
     /* Outer frame context to restore afterwards. */
     const std::string* saveSrc  = m_jsCurScriptSrc;
     std::string        saveUrl  = m_jsCurScriptUrl;
+    int                saveIdx  = m_jsCurScriptIdx;
     bool               saveProg = m_jsProgressiveActive;
     const char*        saveTag  = m_jsVm->dbg_tag;
     int                saveDepth = m_jsVm->call_depth;
@@ -3727,6 +4663,7 @@ int EWebEngine::jsPumpAwaitScript()
 
     m_jsCurScriptSrc    = saveSrc;
     m_jsCurScriptUrl    = saveUrl;
+    m_jsCurScriptIdx    = saveIdx;
     m_jsProgressiveActive = saveProg;
     m_jsVm->dbg_tag     = saveTag;
     m_jsVm->call_depth  = saveDepth;
@@ -3748,7 +4685,16 @@ int EWebEngine::jsAwaitPendingTick(struct st_vm* vm, var_t* promise)
     if(promise != s_last) { s_last = promise; s_deadline = self->ticMs() + 3000; }
     if(self->ticMs() >= s_deadline) return 0;
     int fired = js_dom_poll_timers(vm, self->ticMs());
-    if(fired > 0) return 1;
+    /* Completed fetch/XHR jobs normally settle in engine-loop step 7b
+     * (jsFetchPoll), i.e. only BETWEEN runs. An await spinning on a fetch
+     * response inside this run would never see them: the pump keeps returning
+     * 1 (pending timers exist) while the awaited promise stays pending, and a
+     * retry-around-await caller burns the whole run in 3 s degrade rounds
+     * (amap/baxia boot livelock). Drain the done list here too so the awaited
+     * promise can settle without a host turn; the hydration gate inside
+     * js_web_fetch_poll still holds plain fetches until first commit. */
+    int settled = js_web_fetch_poll(vm);
+    if(fired > 0 || settled > 0) return 1;
     if(js_dom_has_pending_timers(vm)) {
         usleep(1000);
         return 1;
@@ -3886,9 +4832,38 @@ void EWebEngine::jsOnVmStep(struct st_vm* vm)
                 (unsigned)vm->pc, (int)vm->call_depth);
         }
     }
-    if(s_spincut && m_jsRunLong && m_jsSpinCuts < 12) {
+    /* Worker-compute exemption: amap's blob-worker pbf decode (sortByZIndex /
+     * handlerTileBuilding / earcut, src#124) freezes the GL sequence for
+     * seconds - the exact busy-wait signature, but engine-scheduled compute,
+     * not a rAF poll. It was cut 6x3s ("busy-wait cut"), the worker replied
+     * {error} instead of tile geometry and the canvas stayed grey. Two legs:
+     * the synchronous worker_dispatch (worker_task_depth) AND the async
+     * decode continuations, which run in the shared promise-polyfill's
+     * MessageChannel flush OUTSIDE any dispatch - identified by the pc
+     * ranges worker_boot registered for the blob bodies. Keep the freeze
+     * anchor fresh while worker code runs so its seconds are not charged
+     * to the surrounding run. */
+    bool inWorkerCode = vm->worker_task_depth > 0 || js_web_compute_exempt();
+    for(int wi = 0; !inWorkerCode && wi < vm->worker_bc_num; ++wi) {
+        if(vm->pc >= vm->worker_bc_lo[wi] && vm->pc < vm->worker_bc_hi[wi])
+            inWorkerCode = true;
+    }
+    if(inWorkerCode) {
+        m_jsSpinAt = now;
+        m_jsSpinGl = js_webgl_work_seq();
+    }
+    if(s_spincut && m_jsRunLong && m_jsSpinCuts < 12 && !inWorkerCode) {
         unsigned long gseq = js_webgl_work_seq();
-        if(gseq != m_jsSpinGl) {
+        /* Boot exemption: before the FIRST GL work item the sequence is frozen
+         * at 0 by definition, so every multi-second boot compute (amap's et_f
+         * CPS decoder / security chain) looked like a busy-wait and got cut
+         * 12 times, exhausting the security retries and wedging the map init.
+         * The busy-wait this cut targets is a rAF callback DURING rendering
+         * (baidu mapgl), where GL work has already advanced the sequence; only
+         * arm the freeze detector once that is true. */
+        if(gseq == 0) {
+            m_jsSpinAt = now;
+        } else if(gseq != m_jsSpinGl) {
             m_jsSpinPc = (uint32_t)vm->pc;
             m_jsSpinAt = now;
             m_jsSpinGl = gseq;
@@ -3897,7 +4872,17 @@ void EWebEngine::jsOnVmStep(struct st_vm* vm)
             fprintf(stderr, "[spincut] busy-wait cut #%d pc=%u depth=%d after %llums (glseq=%lu)\n",
                 m_jsSpinCuts, (unsigned)vm->pc, (int)vm->call_depth,
                 (unsigned long long)(now - m_jsSpinAt), gseq);
-            vm->terminated = true;
+            /* TEMP EWEB_SPINCUTDBG: name the wedged loop's JS frames. */
+            if(getenv("EWEB_SPINCUTDBG") != nullptr) {
+                char* stk = mario_format_stack(vm, "[spincut] wedged stack");
+                if(stk != nullptr) { fprintf(stderr, "%s\n", stk); free(stk); }
+            }
+            /* Unwind via throw propagation, NOT vm->terminated: terminate clears
+             * the WHOLE value stack, so every live caller operand below the spin
+             * (map-init chain) is wiped and each ancestor func_call silently
+             * returns undefined. A throw truncates per-frame baselines and keeps
+             * the call protocol balanced up to the job top. */
+            vm_throw(vm, "busy-wait cut");
             return;
         }
     }
@@ -4878,7 +5863,28 @@ void* EWebEngine::jsGetCurrentScript(void* ctx)
 
 void* EWebEngine::jsCurrentScriptEl()
 {
-    if(m_jsCurScriptUrl.empty()) return nullptr;
+    if(m_jsCurScriptUrl.empty()) {
+        /* Inline script: no src URL to match. The parser keeps the original
+         * <script> node in the DOM (EWEB_KEEP_SCRIPTS default), so hand back
+         * that element by its original id - SDK starters read data-* attrs
+         * off it (amap: currentScript.getAttribute('data-search-sdk-src');
+         * a null here threw and severed the whole map SDK load chain). */
+        if(m_jsCurScriptIdx >= 0) {
+            size_t idx = (size_t)m_jsCurScriptIdx;
+            if(idx < m_jsScriptEls.size() && m_jsScriptEls[idx] != nullptr)
+                return m_jsScriptEls[idx];
+            std::string id = (idx < m_jsScriptIds.size()) ? m_jsScriptIds[idx] : std::string();
+            if(!id.empty()) {
+                litehtml::document* doc = jsActiveDoc();
+                if(doc != nullptr && doc->root() != nullptr) {
+                    litehtml::element::ptr el = doc->root()->select_one(
+                        (std::string("#") + css_escape_ident(id)).c_str());
+                    if(el != nullptr) return (void*)el;
+                }
+            }
+        }
+        return nullptr;
+    }
     void* el = jsScriptStandInEl(m_jsCurScriptUrl);
     if(el != nullptr) {
         m_jsCurScriptEl = el;
@@ -6035,6 +7041,23 @@ void EWebEngine::jsElGetClientSize(void* ctx, void* el, int* w, int* h)
     if(h) *h = p.height + pad.top + pad.bottom;
 }
 
+/* clientLeft/clientTop: the left/top border width (border edge to padding
+ * edge), CSSOM View. amap's mousePos subtracts these from the event client
+ * coords; reading undefined made every drag/zoom throw LngLat(NaN,NaN). */
+void EWebEngine::jsElGetClientOffset(void* ctx, void* el, int* left, int* top)
+{
+    EWebEngine* self = (EWebEngine*)ctx;
+    if(left) *left = 0;
+    if(top) *top = 0;
+    if(el == nullptr) return;
+    litehtml::element* e = (litehtml::element*)el;
+    if(self != nullptr) self->jsForceReflow();
+    if(e->get_display() == litehtml::display_none) return;
+    litehtml::margins bor = e->get_borders();
+    if(left) *left = bor.left;
+    if(top) *top = bor.top;
+}
+
 /* Live page scroll offset, so the DOM bridge can report viewport-relative
  * bounding rects and a viewport-sized scrolling element. */
 void EWebEngine::jsGetScroll(void* ctx, int* x, int* y)
@@ -6120,6 +7143,35 @@ char* EWebEngine::jsElGetStyle(void* ctx, void* el, const char* prop)
     const char* v = ((litehtml::element*)el)->get_style_property(
         prop, litehtml::css_property_inherited(prop), nullptr);
     if(v == nullptr || v[0] == 0) return nullptr;
+    /* computed line-height is a USED px length in every browser except the
+     * keyword "normal": a unitless 1.55 or a percentage resolves against the
+     * element's own font-size. Returning the raw "1.55" made EwokOS svcinfo's
+     * pageRows = (clientHeight-118)/parseFloat(lineHeight) explode (divide by
+     * 1.55 instead of 19.375), packing all 90 rows into the left column and
+     * leaving the right column empty. Resolve to px here. */
+    if(strcmp(prop, "line-height") == 0 && strcmp(v, "normal") != 0) {
+        char* end = nullptr;
+        double n = strtod(v, &end);
+        if(end != v && end != nullptr) {
+            while(*end == ' ') end++;
+            const char* fs = ((litehtml::element*)el)->get_style_property(
+                "font-size", true, nullptr);
+            double fpx = (fs != nullptr) ? strtod(fs, nullptr) : 16.0;
+            if(fpx <= 0) fpx = 16.0;
+            double px = -1;
+            if(*end == 0) px = n * fpx;                 /* unitless */
+            else if(strcmp(end, "%") == 0) px = n / 100.0 * fpx;
+            else if(strcmp(end, "px") == 0) px = n;
+            else if(strcmp(end, "em") == 0) px = n * fpx;
+            else if(strcmp(end, "rem") == 0) px = n * fpx;
+            else if(strcmp(end, "pt") == 0) px = n * 96.0 / 72.0;
+            if(px >= 0) {
+                char buf[64];
+                snprintf(buf, sizeof(buf), "%gpx", px);
+                return js_strdup_mario(buf);
+            }
+        }
+    }
     return js_strdup_mario(v);
 }
 
@@ -6417,6 +7469,11 @@ float EWebEngine::jsWebGetDpr(void* ctx)
      * selection can never disagree about the display. */
     litehtml::media_features feat;
     self->m_container->get_media_features(feat);
+    /* TEMP A/B (EWEB_DPR): force the JS-side devicePixelRatio so a dummy-driver
+     * run can exercise the retina (scale=2) canvas/viewport path that real
+     * macOS windows use, without a physical display. */
+    const char* dprEnv = getenv("EWEB_DPR");
+    if(dprEnv != nullptr && dprEnv[0] != 0) return (float)atof(dprEnv);
     return (feat.resolution > 0) ? (float)feat.resolution / 96.0f : 1.0f;
 }
 

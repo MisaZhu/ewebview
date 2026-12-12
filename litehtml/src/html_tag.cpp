@@ -6242,7 +6242,8 @@ void litehtml::html_tag::parse_background()
 	if(bg_image && bg_image[0])
 	{
 		if(!t_strncasecmp(bg_image, _t("linear-gradient("), 16) ||
-		   !t_strncasecmp(bg_image, _t("conic-gradient("), 15))
+		   !t_strncasecmp(bg_image, _t("conic-gradient("), 15) ||
+		   !t_strncasecmp(bg_image, _t("radial-gradient("), 16))
 		{
 			/* Paint syntax, not a URL: keep the whole function string so the
 			 * container can rasterise it; parse_css_url would drop it. */
@@ -6259,7 +6260,8 @@ void litehtml::html_tag::parse_background()
 
 	if(!m_bg.m_image.empty() &&
 	   t_strncasecmp(m_bg.m_image.c_str(), _t("linear-gradient("), 16) &&
-	   t_strncasecmp(m_bg.m_image.c_str(), _t("conic-gradient("), 15))
+	   t_strncasecmp(m_bg.m_image.c_str(), _t("conic-gradient("), 15) &&
+	   t_strncasecmp(m_bg.m_image.c_str(), _t("radial-gradient("), 16))
 	{
 		doc->container()->load_image(m_bg.m_image.c_str(), m_bg.m_baseurl.empty() ? 0 : m_bg.m_baseurl.c_str(), true);
 	}
@@ -8331,6 +8333,17 @@ void litehtml::html_tag::init_background_paint(position pos, background_paint &b
 	if(!bg_paint.image.empty())
 	{
 		get_document()->container()->get_image_size(bg_paint.image.c_str(), bg_paint.baseurl.c_str(), bg_paint.image_size);
+		/* Gradients have no intrinsic size: CSS "auto" resolves to the origin
+		 * box, so background-size lengths still apply (a radial dot grid tiles
+		 * at background-size:22px 22px instead of one stretched ellipse). */
+		if((!bg_paint.image_size.width || !bg_paint.image_size.height) &&
+		   (!t_strncasecmp(bg_paint.image.c_str(), _t("linear-gradient("), 16) ||
+		    !t_strncasecmp(bg_paint.image.c_str(), _t("conic-gradient("), 15) ||
+		    !t_strncasecmp(bg_paint.image.c_str(), _t("radial-gradient("), 16)))
+		{
+			bg_paint.image_size.width = bg_paint.origin_box.width;
+			bg_paint.image_size.height = bg_paint.origin_box.height;
+		}
 		if(bg_paint.image_size.width && bg_paint.image_size.height)
 		{
 			litehtml::size img_new_sz = bg_paint.image_size;

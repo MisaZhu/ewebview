@@ -1109,11 +1109,14 @@ std::string EWebContainer::normalizeURL(const eweb_port_t* port, const std::stri
 
 uint8_t* EWebContainer::loadURL(const eweb_port_t* port, const std::string& url, int* sz,
                                 const std::string& pageUrl, bool topLevel,
-                                std::string* finalUrl, EWebRequestDestination destination)
+                                std::string* finalUrl, EWebRequestDestination destination,
+                                std::string* errOut)
 {
     uint8_t* ret = NULL;
     if(sz != NULL)
         *sz = 0;
+    if(errOut != NULL)
+        errOut->clear();
     if(port == NULL)
         return NULL;
 
@@ -1144,6 +1147,17 @@ uint8_t* EWebContainer::loadURL(const eweb_port_t* port, const std::string& url,
         ret = decode_data_url(full_url, sz);
         if(ret != NULL && finalUrl != NULL)
             *finalUrl = full_url;
+        return ret;
+    }
+    if(full_url == "about:blank") {
+        /* The empty document: a white page, like every other browser. Also
+         * the load-error interstitial's "back to safety" target. */
+        ret = (uint8_t*)malloc(1);
+        if(ret != NULL) {
+            ret[0] = 0;
+            if(sz != NULL) *sz = 0;
+            if(finalUrl != NULL) *finalUrl = full_url;
+        }
         return ret;
     }
     if(full_url.compare(0, 7, "file://") == 0) {
@@ -1209,14 +1223,23 @@ uint8_t* EWebContainer::loadURL(const eweb_port_t* port, const std::string& url,
             }
 
             eweb_http_response_t resp;
+            /* TEMP EWEB_NETDBG: per-hop resource timeline (boot waterfall census) */
+            uint64_t hop_start_ms = port->clock.tic_ms(port->clock.ud);
+            if(getenv("EWEB_NETDBG") != NULL)
+                fprintf(stderr, "[netdbg] GET start t=%llu %s\n", (unsigned long long)hop_start_ms, cur_url.c_str());
             /* Resource loads are always plain GETs with no body. */
             if(!port->net.request(port->net.ud, cur_url.c_str(), "GET", NULL, 0,
                                   req_hdrs.empty() ? NULL : &req_hdrs[0],
                                   (int)req_hdrs.size(), &resp)) {
                 EWEB_LOG("[ewebview] loadURL http: request failed url=%s cost=%u ms\n",
                     cur_url.c_str(), (uint32_t)(port->clock.tic_ms(port->clock.ud) - start_ms));
+                if(errOut != NULL) *errOut = "connection failed";
                 return NULL;
             }
+            if(getenv("EWEB_NETDBG") != NULL)
+                fprintf(stderr, "[netdbg] GET done t=%llu %s status=%d body=%d cost=%u ms\n",
+                        (unsigned long long)port->clock.tic_ms(port->clock.ud), cur_url.c_str(), resp.status, resp.body_size,
+                        (uint32_t)(port->clock.tic_ms(port->clock.ud) - hop_start_ms));
 
             /* Store Set-Cookie before anything else: a login flow sets its
              * session cookie on the 302, and an error status may carry one
@@ -1250,6 +1273,8 @@ uint8_t* EWebContainer::loadURL(const eweb_port_t* port, const std::string& url,
                 EWEB_LOG("[ewebview] loadURL http error: url=%s status=%d body=%d cost=%u ms\n",
                     cur_url.c_str(), resp.status, resp.body_size,
                     (uint32_t)(port->clock.tic_ms(port->clock.ud) - start_ms));
+                if(errOut != NULL)
+                    *errOut = resp.error_msg != NULL ? resp.error_msg : "transport error";
                 port->net.free_response(port->net.ud, &resp);
                 return NULL;
             }
@@ -1258,6 +1283,7 @@ uint8_t* EWebContainer::loadURL(const eweb_port_t* port, const std::string& url,
                 EWEB_LOG("[ewebview] loadURL http status: url=%s status=%d body=%d cost=%u ms\n",
                     cur_url.c_str(), resp.status, resp.body_size,
                     (uint32_t)(port->clock.tic_ms(port->clock.ud) - start_ms));
+                if(errOut != NULL) *errOut = "http status " + std::to_string(resp.status);
                 port->net.free_response(port->net.ud, &resp);
                 return NULL;
             }
@@ -1266,6 +1292,7 @@ uint8_t* EWebContainer::loadURL(const eweb_port_t* port, const std::string& url,
                 EWEB_LOG("[ewebview] loadURL http empty body: url=%s status=%d cost=%u ms\n",
                     cur_url.c_str(), resp.status,
                     (uint32_t)(port->clock.tic_ms(port->clock.ud) - start_ms));
+                if(errOut != NULL) *errOut = "empty response body";
                 port->net.free_response(port->net.ud, &resp);
                 return NULL;
             }
@@ -1786,6 +1813,132 @@ static uint32_t sample_linear_gradient(const LinearGradient& grad, float t)
     return (al << 24) | (r << 16) | (g << 8) | bl;
 }
 
+/* CSS radial-gradient(): default ellipse / farthest-corner sizing. Stops
+ * carry px offsets when any stop uses px (dot grids: `rgba(...) 1px,
+ * transparent 1px`), otherwise fractions of the gradient ray. */
+struct RadialGradient {
+    bool circle;
+    bool px;
+    std::vector<GradientStop> stops;
+};
+
+static bool parse_radial_gradient(const std::string& val, RadialGradient& out)
+{
+    size_t open = val.find('(');
+    size_t close = val.rfind(')');
+    if (open == std::string::npos || close == std::string::npos || close < open)
+        return false;
+    std::vector<std::string> parts;
+    split_top_level_commas(val.substr(open + 1, close - open - 1), parts);
+    out.circle = false;
+    out.px = false;
+    out.stops.clear();
+    size_t first_stop = 0;
+    if (!parts.empty()) {
+        std::string head = eweb_trim(parts[0]);
+        std::string tok0 = head.substr(0, head.find(' '));
+        if (tok0 == "circle" || tok0 == "ellipse" || tok0 == "at" ||
+            tok0.compare(0, 8, "closest-") == 0 || tok0.compare(0, 9, "farthest-") == 0) {
+            out.circle = (tok0 == "circle");
+            first_stop = 1;
+        }
+    }
+    std::vector<std::string> rests;
+    for (size_t i = first_stop; i < parts.size(); i++) {
+        std::string tok = eweb_trim(parts[i]);
+        if (tok.empty())
+            continue;
+        std::string color_str;
+        std::string rest;
+        size_t paren = tok.find('(');
+        if (paren != std::string::npos) {
+            size_t cp = tok.rfind(')');
+            if (cp == std::string::npos)
+                continue;
+            color_str = tok.substr(0, cp + 1);
+            rest = eweb_trim(tok.substr(cp + 1));
+        } else {
+            size_t sp = tok.find(' ');
+            if (sp == std::string::npos) {
+                color_str = tok;
+            } else {
+                color_str = tok.substr(0, sp);
+                rest = eweb_trim(tok.substr(sp + 1));
+            }
+        }
+        GradientStop st;
+        st.off = -1.0f;
+        litehtml::web_color clr = litehtml::web_color::from_string(color_str.c_str(), 0);
+        st.r = clr.red;
+        st.g = clr.green;
+        st.b = clr.blue;
+        st.a = clr.alpha;
+        out.stops.push_back(st);
+        rests.push_back(rest);
+        if (rest.size() > 2 && rest.compare(rest.size() - 2, 2, "px") == 0)
+            out.px = true;
+    }
+    if (out.stops.size() < 2)
+        return false;
+    for (size_t i = 0; i < out.stops.size(); i++) {
+        const std::string& rest = rests[i];
+        if (rest.empty())
+            continue;
+        float v = (float)atof(rest.c_str());
+        if (!out.px && rest[rest.size() - 1] == '%')
+            v /= 100.0f;
+        out.stops[i].off = v;
+    }
+    return true;
+}
+
+/* Resolve missing stop offsets once the gradient ray length is known
+ * (px mode: an unset last stop lands on the ray; fraction mode: on 1). */
+static void finalize_radial_gradient(RadialGradient& grad, float ray)
+{
+    if (grad.stops.front().off < 0.0f)
+        grad.stops.front().off = 0.0f;
+    if (grad.stops.back().off < 0.0f)
+        grad.stops.back().off = grad.px ? ray : 1.0f;
+    for (size_t i = 0; i < grad.stops.size();) {
+        if (grad.stops[i].off >= 0.0f) {
+            i++;
+            continue;
+        }
+        size_t j = i;
+        while (j < grad.stops.size() && grad.stops[j].off < 0.0f)
+            j++;
+        float lo = grad.stops[i - 1].off;
+        float hi = (j < grad.stops.size()) ? grad.stops[j].off : (grad.px ? ray : 1.0f);
+        for (size_t k = i; k < j; k++)
+            grad.stops[k].off = lo + (hi - lo) * (float)(k - i + 1) / (float)(j - i + 1);
+        i = j;
+    }
+    for (size_t i = 1; i < grad.stops.size(); i++)
+        if (grad.stops[i].off < grad.stops[i - 1].off)
+            grad.stops[i].off = grad.stops[i - 1].off;
+}
+
+static uint32_t sample_radial_gradient(const RadialGradient& grad, float t)
+{
+    if (t <= grad.stops.front().off || t >= grad.stops.back().off) {
+        const GradientStop& a = (t <= grad.stops.front().off) ? grad.stops.front() : grad.stops.back();
+        return ((uint32_t)a.a << 24) | ((uint32_t)a.r << 16) | ((uint32_t)a.g << 8) | (uint32_t)a.b;
+    }
+    size_t i = 1;
+    while (i + 1 < grad.stops.size() && grad.stops[i].off < t)
+        i++;
+    const GradientStop& a = grad.stops[i - 1];
+    const GradientStop& b = grad.stops[i];
+    float span = b.off - a.off;
+    float f = (span > 1e-6f) ? (t - a.off) / span : 0.0f;
+    uint32_t r = (uint32_t)(a.r + (b.r - a.r) * f);
+    uint32_t g = (uint32_t)(a.g + (b.g - a.g) * f);
+    uint32_t bl = (uint32_t)(a.b + (b.b - a.b) * f);
+    uint32_t al = (uint32_t)(a.a + (b.a - a.a) * f);
+    return (al << 24) | (r << 16) | (g << 8) | bl;
+}
+
 struct BoxShadowSpec {
     float x, y, blur, spread;
     std::string color;
@@ -2067,6 +2220,106 @@ bool EWebContainer::paint_image_mask(eweb_surface_t* dst, const litehtml::backgr
     return true;
 }
 
+/* Solid background-color box paint (mask / transform / rounded / plain).
+ * Split out of draw_background so the colour can be laid down BEFORE the
+ * gradient/image branches, which return early and used to skip it. */
+void EWebContainer::paint_solid_bg(eweb_surface_t* s, const eweb_gfx_t* gfx,
+    const litehtml::background_paint& bg, uint32_t color, int xf_dx, int xf_dy)
+{
+    /* mask-image over a solid background-color: paint the colour through
+     * the mask's alpha instead of a filled rect. While the mask bitmap is
+     * still fetching, fall through to the unmasked paint (the async load
+     * triggers a repaint that swaps the shaped glyph in). */
+    if(paint_image_mask(s, bg, color, xf_dx, xf_dy))
+        return;
+    if(m_xform_on && !bg.is_root) {
+        /* CSS transform: the software HAL has no transformed blit, so fill
+         * the (rounded) box through the paint matrix as a polygon. Rounded
+         * corners are approximated with arc segments; gradient/image
+         * backgrounds are not transformed in this path (rare combination).
+         * Content (text/children) is painted separately and stays
+         * untransformed in this phase. */
+        const float* M = m_xform;
+        const litehtml::position& cb = bg.clip_box;
+        float X = (float)cb.x, Y = (float)cb.y;
+        float W = (float)cb.width, H = (float)cb.height;
+        if(W > 0.0f && H > 0.0f) {
+            float rtl = (float)bg.border_radius.top_left_x,     rty = (float)bg.border_radius.top_left_y;
+            float rtr = (float)bg.border_radius.top_right_x,    rry = (float)bg.border_radius.top_right_y;
+            float rbr = (float)bg.border_radius.bottom_right_x, rby = (float)bg.border_radius.bottom_right_y;
+            float rbl = (float)bg.border_radius.bottom_left_x,  rly = (float)bg.border_radius.bottom_left_y;
+            /* Clamp opposing corners so arcs never overlap (CSS rule). */
+            float f = 1.0f;
+            if(rtl + rtr > 0) f = std::min(f, W / (rtl + rtr));
+            if(rbl + rbr > 0) f = std::min(f, W / (rbl + rbr));
+            if(rty + rly > 0) f = std::min(f, H / (rty + rly));
+            if(rry + rby > 0) f = std::min(f, H / (rry + rby));
+            rtl *= f; rtr *= f; rbr *= f; rbl *= f;
+            rty *= f; rry *= f; rby *= f; rly *= f;
+            std::vector<float> local;
+            local.reserve(64);
+            const int SEG = 6;
+            auto arc = [&](float cx, float cy, float rx, float ry, float a0, float a1) {
+                for(int i = 0; i <= SEG; i++) {
+                    float a = a0 + (a1 - a0) * (float)i / (float)SEG;
+                    local.push_back(cx + rx * cosf(a));
+                    local.push_back(cy + ry * sinf(a));
+                }
+            };
+            const float kPi = 3.14159265358979f;
+            /* Clockwise from the top-left corner. */
+            local.push_back(X + rtl); local.push_back(Y);
+            local.push_back(X + W - rtr); local.push_back(Y);
+            if(rtr > 0 && rry > 0) arc(X + W - rtr, Y + rry, rtr, rry, -kPi * 0.5f, 0.0f);
+            local.push_back(X + W); local.push_back(Y + H - rby);
+            if(rbr > 0 && rby > 0) arc(X + W - rbr, Y + H - rby, rbr, rby, 0.0f, kPi * 0.5f);
+            local.push_back(X + rbl); local.push_back(Y + H);
+            if(rbl > 0 && rly > 0) arc(X + rbl, Y + H - rly, rbl, rly, kPi * 0.5f, kPi);
+            local.push_back(X); local.push_back(Y + rty);
+            if(rtl > 0 && rty > 0) arc(X + rtl, Y + rty, rtl, rty, kPi, kPi * 1.5f);
+            /* Transform every point and compute the bbox clip. */
+            size_t n = local.size() / 2;
+            std::vector<float> pts(n * 2);
+            float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
+            for(size_t i = 0; i < n; i++) {
+                float lx = local[i * 2], ly = local[i * 2 + 1];
+                float dx = M[0] * lx + M[2] * ly + M[4];
+                float dy = M[1] * lx + M[3] * ly + M[5];
+                pts[i * 2] = dx; pts[i * 2 + 1] = dy;
+                if(dx < minx) minx = dx;
+                if(dx > maxx) maxx = dx;
+                if(dy < miny) miny = dy;
+                if(dy > maxy) maxy = dy;
+            }
+            litehtml::position cp;
+            cp.x = (int)floorf(minx); cp.y = (int)floorf(miny);
+            cp.width = (int)ceilf(maxx) - cp.x + 1;
+            cp.height = (int)ceilf(maxy) - cp.y + 1;
+            std::vector<int> counts(1, (int)n);
+            if(!fill_polys_aa(s, gfx, cp, pts.data(), counts.data(), 1, color))
+                fill_polys_nz(s, gfx, cp, pts.data(), counts.data(), 1, color);
+            return;
+        }
+    }
+    int rad_x = bg.border_radius.top_left_x;
+    int rad_y = bg.border_radius.top_left_y;
+    bool rounded = (rad_x > 0 || rad_y > 0) &&
+        bg.border_radius.top_right_x == rad_x &&
+        bg.border_radius.bottom_left_x == rad_x &&
+        bg.border_radius.bottom_right_x == rad_x &&
+        bg.border_radius.top_left_y == rad_y &&
+        bg.border_radius.top_right_y == rad_y &&
+        bg.border_radius.bottom_left_y == rad_y &&
+        bg.border_radius.bottom_right_y == rad_y;
+    if(rounded && gfx->fill_round)
+        gfx->fill_round(gfx->ud, s, bg.clip_box.x, bg.clip_box.y, bg.clip_box.width, bg.clip_box.height,
+            rad_x > rad_y ? rad_x : rad_y, color);
+    else if(fill_rect_round_clipped(s, gfx, bg.clip_box, color))
+        ;
+    else if(gfx->fill_rect)
+        gfx->fill_rect(gfx->ud, s, bg.clip_box.x, bg.clip_box.y, bg.clip_box.width, bg.clip_box.height, color);
+}
+
 void EWebContainer::draw_background(litehtml::uint_ptr hdc, const litehtml::background_paint& bg)
 {
     eweb_surface_t* s = (eweb_surface_t*)hdc;
@@ -2105,6 +2358,90 @@ void EWebContainer::draw_background(litehtml::uint_ptr hdc, const litehtml::back
             if (parse_box_shadow(layers[i - 1], sh))
                 paint_box_shadow(s, gfx, bg, sh, this);
         }
+    }
+
+    /* Solid background-color paints UNDER gradients/images: those branches
+     * return early, so the colour must be laid down first (body = teal
+     * background-color + radial-gradient dot grid). */
+    uint32_t color = web_color_to_argb(bg.color);
+    uint8_t alpha = color >> 24;
+    bool color_painted = false;
+    if (alpha > 0) {
+        /* The root background propagates to the canvas in CSS: it must cover
+         * the whole viewport, not just the html box. */
+        if (bg.is_root && gfx->fill_rect)
+            gfx->fill_rect(gfx->ud, s, 0, 0, m_client_width, m_client_height, color);
+        paint_solid_bg(s, gfx, bg, color, xf_dx, xf_dy);
+        color_painted = true;
+    }
+
+    /* CSS radial-gradient(): rasterise the clip box in one surface, sampling
+     * each pixel inside its background-size tile (modulo the tile grid), so
+     * dot-grid bodies (background-size:22px 22px + repeat) tile like a decoded
+     * image instead of stretching one ellipse over the whole box. */
+    if (eweb_starts_with_ci(bg.image, "radial-gradient(")) {
+        const litehtml::position& cb = bg.clip_box;
+        RadialGradient grad;
+        if (cb.width <= 0 || cb.height <= 0 || !parse_radial_gradient(bg.image, grad))
+            return;
+        if (!gfx->surface_new || !gfx->surface_pixels || !gfx->surface_free || !gfx->blit_fit_alpha)
+            return;
+        int tw = bg.image_size.width > 0 ? bg.image_size.width : cb.width;
+        int th = bg.image_size.height > 0 ? bg.image_size.height : cb.height;
+        if (tw <= 0 || th <= 0)
+            return;
+        eweb_surface_t* tmp = gfx->surface_new(gfx->ud, cb.width, cb.height);
+        if (!tmp)
+            return;
+        int pw = 0, ph = 0;
+        uint32_t* px = gfx->surface_pixels(gfx->ud, tmp, &pw, &ph);
+        if (px && pw > 0 && ph > 0) {
+            float W = (float)tw, H = (float)th;
+            float cx = W * 0.5f, cy = H * 0.5f;
+            float dx = cx > W - cx ? cx : W - cx;
+            float dy = cy > H - cy ? cy : H - cy;
+            float ray = sqrtf(dx * dx + dy * dy);
+            if (ray <= 1e-6f) ray = 1.0f;
+            /* farthest-corner (default): circle radius = corner distance;
+             * ellipse radii = sqrt(2) x per-axis corner distances. */
+            float rx = grad.circle ? ray : dx * 1.41421356f;
+            float ry = grad.circle ? ray : dy * 1.41421356f;
+            if (rx <= 1e-6f) rx = 1.0f;
+            if (ry <= 1e-6f) ry = 1.0f;
+            finalize_radial_gradient(grad, ray);
+            bool tile_x = (bg.repeat == litehtml::background_repeat_repeat ||
+                           bg.repeat == litehtml::background_repeat_repeat_x);
+            bool tile_y = (bg.repeat == litehtml::background_repeat_repeat ||
+                           bg.repeat == litehtml::background_repeat_repeat_y);
+            float kx = (float)cb.width / (float)pw, ky = (float)cb.height / (float)ph;
+            for (int yy = 0; yy < ph; yy++) {
+                float Y = (float)cb.y + (yy + 0.5f) * ky - (float)bg.position_y;
+                if (tile_y) {
+                    Y = fmodf(Y, H);
+                    if (Y < 0) Y += H;
+                } else if (Y < 0 || Y >= H) {
+                    for (int xx = 0; xx < pw; xx++) px[yy * pw + xx] = 0;
+                    continue;
+                }
+                for (int xx = 0; xx < pw; xx++) {
+                    float X = (float)cb.x + (xx + 0.5f) * kx - (float)bg.position_x;
+                    if (tile_x) {
+                        X = fmodf(X, W);
+                        if (X < 0) X += W;
+                    } else if (X < 0 || X >= W) {
+                        px[yy * pw + xx] = 0;
+                        continue;
+                    }
+                    float nx = (X - cx) / rx, ny = (Y - cy) / ry;
+                    float d = sqrtf(nx * nx + ny * ny);
+                    px[yy * pw + xx] = sample_radial_gradient(grad, grad.px ? d * ray : d);
+                }
+            }
+            apply_mask_alpha(tmp, bg, cb.width, cb.height);
+            gfx->blit_fit_alpha(gfx->ud, tmp, 0, 0, cb.width, cb.height, s, cb.x + xf_dx, cb.y + xf_dy, cb.width, cb.height, 0xFF);
+        }
+        gfx->surface_free(gfx->ud, tmp);
+        return;
     }
 
     bool is_linear_gradient = eweb_starts_with_ci(bg.image, "linear-gradient(");
@@ -2392,112 +2729,11 @@ void EWebContainer::draw_background(litehtml::uint_ptr hdc, const litehtml::back
         do_image = true;
     }
 
-    uint32_t color = web_color_to_argb(bg.color);
-    uint8_t alpha = color >> 24;
-
-    /* The root background propagates to the canvas in CSS: it must cover the
-     * whole viewport, not just the html box. Painting only the html box left
-     * any window margin the layout did not reach untouched, so a stale frame
-     * showed through at the left/bottom edges (leaf photo bleed). */
-    if(bg.is_root && alpha > 0 && gfx->fill_rect)
-        gfx->fill_rect(gfx->ud, s, 0, 0, m_client_width, m_client_height, color);
-
-    if(!do_image) {
-        if(alpha == 0)
-            return;
-        /* mask-image over a solid background-color: paint the colour through
-         * the mask's alpha instead of a filled rect. While the mask bitmap is
-         * still fetching, fall through to the unmasked paint (the async load
-         * triggers a repaint that swaps the shaped glyph in). */
-        if(paint_image_mask(s, bg, color, xf_dx, xf_dy))
-            return;
-        if(m_xform_on && !bg.is_root) {
-            /* CSS transform: the software HAL has no transformed blit, so fill
-             * the (rounded) box through the paint matrix as a polygon. Rounded
-             * corners are approximated with arc segments; gradient/image
-             * backgrounds are not transformed in this path (rare combination).
-             * Content (text/children) is painted separately and stays
-             * untransformed in this phase. */
-            const float* M = m_xform;
-            const litehtml::position& cb = bg.clip_box;
-            float X = (float)cb.x, Y = (float)cb.y;
-            float W = (float)cb.width, H = (float)cb.height;
-            if(W > 0.0f && H > 0.0f) {
-                float rtl = (float)bg.border_radius.top_left_x,     rty = (float)bg.border_radius.top_left_y;
-                float rtr = (float)bg.border_radius.top_right_x,    rry = (float)bg.border_radius.top_right_y;
-                float rbr = (float)bg.border_radius.bottom_right_x, rby = (float)bg.border_radius.bottom_right_y;
-                float rbl = (float)bg.border_radius.bottom_left_x,  rly = (float)bg.border_radius.bottom_left_y;
-                /* Clamp opposing corners so arcs never overlap (CSS rule). */
-                float f = 1.0f;
-                if(rtl + rtr > 0) f = std::min(f, W / (rtl + rtr));
-                if(rbl + rbr > 0) f = std::min(f, W / (rbl + rbr));
-                if(rty + rly > 0) f = std::min(f, H / (rty + rly));
-                if(rry + rby > 0) f = std::min(f, H / (rry + rby));
-                rtl *= f; rtr *= f; rbr *= f; rbl *= f;
-                rty *= f; rry *= f; rby *= f; rly *= f;
-                std::vector<float> local;
-                local.reserve(64);
-                const int SEG = 6;
-                auto arc = [&](float cx, float cy, float rx, float ry, float a0, float a1) {
-                    for(int i = 0; i <= SEG; i++) {
-                        float a = a0 + (a1 - a0) * (float)i / (float)SEG;
-                        local.push_back(cx + rx * cosf(a));
-                        local.push_back(cy + ry * sinf(a));
-                    }
-                };
-                const float kPi = 3.14159265358979f;
-                /* Clockwise from the top-left corner. */
-                local.push_back(X + rtl); local.push_back(Y);
-                local.push_back(X + W - rtr); local.push_back(Y);
-                if(rtr > 0 && rry > 0) arc(X + W - rtr, Y + rry, rtr, rry, -kPi * 0.5f, 0.0f);
-                local.push_back(X + W); local.push_back(Y + H - rby);
-                if(rbr > 0 && rby > 0) arc(X + W - rbr, Y + H - rby, rbr, rby, 0.0f, kPi * 0.5f);
-                local.push_back(X + rbl); local.push_back(Y + H);
-                if(rbl > 0 && rly > 0) arc(X + rbl, Y + H - rly, rbl, rly, kPi * 0.5f, kPi);
-                local.push_back(X); local.push_back(Y + rty);
-                if(rtl > 0 && rty > 0) arc(X + rtl, Y + rty, rtl, rty, kPi, kPi * 1.5f);
-                /* Transform every point and compute the bbox clip. */
-                size_t n = local.size() / 2;
-                std::vector<float> pts(n * 2);
-                float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
-                for(size_t i = 0; i < n; i++) {
-                    float lx = local[i * 2], ly = local[i * 2 + 1];
-                    float dx = M[0] * lx + M[2] * ly + M[4];
-                    float dy = M[1] * lx + M[3] * ly + M[5];
-                    pts[i * 2] = dx; pts[i * 2 + 1] = dy;
-                    if(dx < minx) minx = dx;
-                    if(dx > maxx) maxx = dx;
-                    if(dy < miny) miny = dy;
-                    if(dy > maxy) maxy = dy;
-                }
-                litehtml::position cp;
-                cp.x = (int)floorf(minx); cp.y = (int)floorf(miny);
-                cp.width = (int)ceilf(maxx) - cp.x + 1;
-                cp.height = (int)ceilf(maxy) - cp.y + 1;
-                std::vector<int> counts(1, (int)n);
-                if(!fill_polys_aa(s, gfx, cp, pts.data(), counts.data(), 1, color))
-                    fill_polys_nz(s, gfx, cp, pts.data(), counts.data(), 1, color);
-                return;
-            }
-        }
-        int rad_x = bg.border_radius.top_left_x;
-        int rad_y = bg.border_radius.top_left_y;
-        bool rounded = (rad_x > 0 || rad_y > 0) &&
-            bg.border_radius.top_right_x == rad_x &&
-            bg.border_radius.bottom_left_x == rad_x &&
-            bg.border_radius.bottom_right_x == rad_x &&
-            bg.border_radius.top_left_y == rad_y &&
-            bg.border_radius.top_right_y == rad_y &&
-            bg.border_radius.bottom_left_y == rad_y &&
-            bg.border_radius.bottom_right_y == rad_y;
-        if(rounded && gfx->fill_round)
-            gfx->fill_round(gfx->ud, s, bg.clip_box.x, bg.clip_box.y, bg.clip_box.width, bg.clip_box.height,
-                rad_x > rad_y ? rad_x : rad_y, color);
-        else if(fill_rect_round_clipped(s, gfx, bg.clip_box, color))
-            ;
-        else if(gfx->fill_rect)
-            gfx->fill_rect(gfx->ud, s, bg.clip_box.x, bg.clip_box.y, bg.clip_box.width, bg.clip_box.height, color);
-    } else {
+    /* background-color was laid down above, before the gradient/image
+     * branches (they return early and used to skip it). The only remaining
+     * work is the image-pending placeholder, and only when no colour has
+     * been painted yet. */
+    if(do_image && !color_painted) {
         // Keep image boxes visible before the real bitmap arrives so HTML can
         // render immediately and swap the image in on a later repaint.
         uint32_t fill = alpha != 0 ? color : 0xFFE8E8E8;
@@ -2679,6 +2915,36 @@ void EWebContainer::draw_svg(litehtml::uint_ptr hdc, const litehtml::position& p
 
 void EWebContainer::transform_text(litehtml::tstring& text, litehtml::text_transform tt)
 {
+    /* CSS text-transform: uppercase/lowercase fold ASCII letters in place
+     * (UTF-8 lead/continuation bytes are >= 0x80 and stay untouched);
+     * capitalize uppercases the first letter of each whitespace-delimited
+     * word. Mirrors the drawn/measure string contract in el_text. */
+    if(tt == litehtml::text_transform_none)
+        return;
+    bool word_start = true;
+    for(size_t i = 0; i < text.size(); i++)
+    {
+        unsigned char c = (unsigned char)text[i];
+        if(tt == litehtml::text_transform_capitalize)
+        {
+            if(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f')
+                word_start = true;
+            else if(word_start)
+            {
+                if(c >= 'a' && c <= 'z') text[i] = (litehtml::tchar_t)(c - 'a' + 'A');
+                word_start = false;
+            }
+            continue;
+        }
+        if(tt == litehtml::text_transform_uppercase)
+        {
+            if(c >= 'a' && c <= 'z') text[i] = (litehtml::tchar_t)(c - 'a' + 'A');
+        }
+        else if(c >= 'A' && c <= 'Z')
+        {
+            text[i] = (litehtml::tchar_t)(c - 'A' + 'a');
+        }
+    }
 }
 
 void EWebContainer::push_paint_transform(const float m[6])

@@ -13,6 +13,10 @@ void HttpsResponseFree(TinyHttpsResponse* response) {
 void HttpsRequestSetMaxRedirections(TinyHttpsRequest* request, int max_redirections) {
     BearHttpsRequest_set_max_redirections(request, max_redirections);
 }
+
+void HttpsRequestSetInsecure(TinyHttpsRequest* request, int on) {
+    BearHttpsRequest_set_insecure(request, on);
+}
  
 void HttpsRequestSetTimeout(TinyHttpsRequest* request, int timeout_ms) {
     BearHttpsRequest_set_timeout(request, timeout_ms);

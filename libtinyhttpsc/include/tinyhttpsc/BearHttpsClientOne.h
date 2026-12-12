@@ -57,6 +57,9 @@ void BearHttpsRequest_set_max_redirections(BearHttpsRequest *self, int max_redir
 void BearHttpsRequest_set_dns_providers(BearHttpsRequest *self, BearHttpsClientDnsProvider *dns_providers, int total_dns_proviers);
 void BearHttpsRequest_set_chunk_header_read_props(BearHttpsRequest *self, int chunk_size, int max_chunk_size);
 void BearHttpsRequest_set_trusted_anchors(BearHttpsRequest *self, void *trust_anchors, size_t trusted_anchors_size);
+/* Opt-in: accept self-signed / unknown-CA certificate chains for this request
+ * (embedder must show a certificate warning and get user consent first). */
+void BearHttpsRequest_set_insecure(BearHttpsRequest *self, int on);
 void BearHttpsRequest_represent(BearHttpsRequest *self);
 void BearHttpsRequest_free(BearHttpsRequest *self);
 void BearHttpsRequest_send_any_with_ownership_control(BearHttpsRequest *self, unsigned char *content, long size, short ownership_mode);
