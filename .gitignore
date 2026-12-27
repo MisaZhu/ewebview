@@ -72,5 +72,5 @@ build_*/
 _scratch*/
 .temp*
 .tmp*
-litehtml/aarch64/.hw-current
+.hw-current
 .qoder_shots/
