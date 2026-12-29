@@ -32,6 +32,37 @@ static size_t utf8_seq_len(unsigned char b)
 	return 1;
 }
 
+// Ordinary spaces are separate layout nodes. Give a non-breaking space
+// the same shaping boundary without introducing a wrap opportunity: the
+// port rounds advances per run, so shaping it together with the next word
+// moves glyphs within that word by a pixel. Use identical runs for the
+// measured width, caret and paint.
+template<class Emit>
+static int word_runs(const char* text, litehtml::document_container* container,
+	litehtml::uint_ptr font, Emit emit)
+{
+	const char* nbsp = "\xc2\xa0";
+	int x = 0;
+	auto run = [&](const char* s) {
+		int width = container->text_width(s, font);
+		emit(s, x, width);
+		x += width;
+	};
+	while(const char* space = strstr(text, nbsp))
+	{
+		if(space > text) run(litehtml::tstring(text, space - text).c_str());
+		run(nbsp);
+		text = space + 2;
+	}
+	if(*text) run(text);
+	return x;
+}
+
+static int measure_words(const char* text, litehtml::document_container* container, litehtml::uint_ptr font)
+{
+	return word_runs(text, container, font, [](const char*, int, int) {});
+}
+
 litehtml::el_text::el_text(const tchar_t* text, litehtml::document* doc) : element(doc)
 {
 	if(text)
@@ -115,6 +146,9 @@ void litehtml::el_text::parse_styles(bool is_reparse)
 	{
 		m_text_transform = text_transform_none;
 	}
+	// A restyle may switch from collapsing to preserved whitespace.
+	// Never carry the single transformed space across that transition.
+	m_use_transformed = false;
 	if(m_text_transform != text_transform_none)
 	{
 		m_transformed_text	= m_text;
@@ -170,7 +204,7 @@ void litehtml::el_text::parse_styles(bool is_reparse)
 		{
 			uint64_t measure_start = sprof ? sys_tic_ms(0) : 0;
 			const tchar_t* drawn = m_use_transformed ? m_transformed_text.c_str() : m_text.c_str();
-			m_size.width	= doc->container()->text_width(drawn, font);
+			m_size.width = measure_words(drawn, doc->container(), font);
 			/* CSS text-3 letter-spacing: every glyph advance grows by the
 			 * spacing, so the run's measured width grows by spacing times the
 			 * code-point count. Line breaking and alignment read m_size.width,
@@ -223,7 +257,7 @@ bool litehtml::el_text::get_caret_rect(int offset, position& rect)
 	element::ptr el_parent = parent();
 	uint_ptr font = el_parent ? el_parent->get_font() : get_font();
 	rect = get_placement_layout();
-	rect.x += doc->container()->text_width(prefix.c_str(), font);
+	rect.x += measure_words(prefix.c_str(), doc->container(), font);
 	rect.width = 0;
 	return true;
 }
@@ -249,6 +283,11 @@ void litehtml::el_text::draw( uint_ptr hdc, int x, int y, const position* clip )
 			{
 				uint_ptr font = el_parent->get_font();
 				litehtml::web_color color = el_parent->get_color(_t("color"), true, doc->get_def_color());
+				auto owner = el_parent;
+				while(owner && owner->get_display() == display_inline && !owner->get_style_property_own(_t("color")))
+					owner = owner->parent();
+				if(owner && owner->is_html_tag())
+					color = static_cast<html_tag*>(owner)->first_line_color(m_box, color);
 				const tchar_t* drawn = m_use_transformed ? m_transformed_text.c_str() : m_text.c_str();
 				if(m_letter_spacing != 0)
 				{
@@ -270,6 +309,14 @@ void litehtml::el_text::draw( uint_ptr hdc, int x, int y, const position* clip )
 						xoff += p.width + m_letter_spacing;
 						s += L;
 					}
+				} else if(strstr(drawn, "\xc2\xa0"))
+				{
+					word_runs(drawn, doc->container(), font, [&](const char* run, int xoff, int width) {
+						position p = pos;
+						p.x += xoff;
+						p.width = width;
+						doc->container()->draw_text(hdc, run, font, color, p);
+					});
 				} else
 				{
 					doc->container()->draw_text(hdc, drawn, font, color, pos);

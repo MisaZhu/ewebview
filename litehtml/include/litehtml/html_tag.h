@@ -45,6 +45,8 @@ namespace litehtml
 		string_vector			m_class_values;
 		tstring					m_tag;
 		litehtml::style			m_style;
+		std::unique_ptr<litehtml::style> m_first_line;
+		bool m_flow_root = false;
 		/* Animation-driven property overrides (Phase 2). Written by
 		 * document::tick_animations, read by parse_styles AFTER the cascade
 		 * so an in-flight transition/animation wins over authored values.
@@ -365,6 +367,8 @@ namespace litehtml
 		 * costs more than the per-frame relayout budget it protects. */
 		bool						subtree_within_budget(int limit) const;
 		virtual void				draw(uint_ptr hdc, int x, int y, const position* clip) override;
+		web_color first_line_color(const box* line, web_color color);
+		int first_line_baseline() const;
 		virtual void				draw_background(uint_ptr hdc, int x, int y, const position* clip) override;
 		/* CSS transform subset (rotate/translate*): parse into m_transform and
 		 * compose the device-space paint matrix for `box` (origin = box center,
@@ -463,6 +467,7 @@ namespace litehtml
 		bool						css_effective_clip_rect(position& out, int x, int y) const;
 		bool						css_clip_hides_all(int x, int y) const;
 		int							render_box(int x, int y, int max_width, bool second_pass = false);
+		void resolve_margin_runs();
 		/* css-mult-3 balanced column flow over block-level children. Returns
 		 * the container content height, or -1 when the box is not eligible
 		 * (inline children need line-level fragmentation) and normal flow

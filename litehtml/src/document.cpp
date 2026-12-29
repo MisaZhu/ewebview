@@ -1,5 +1,6 @@
 #include "html.h"
 #include "document.h"
+#include <cmath>
 #include <stdint.h>
 #include <string.h>
 #include <stddef.h>
@@ -369,6 +370,8 @@ litehtml::document::ptr litehtml::document::createFromUTF8(const char* str, lite
 		return nullptr;
 	}
 
+	doc->m_quirks = output->document &&
+		output->document->v.document.doc_type_quirks_mode == GUMBO_DOCTYPE_QUIRKS;
 	// Create litehtml::elements.
 	elements_vector root_elements;
 	reset_create_node_profile();
@@ -641,6 +644,15 @@ litehtml::uint_ptr litehtml::document::add_font( const tchar_t* name, int size, 
 	return ret;
 }
 
+void litehtml::document::refresh_font_metrics()
+{
+	// A downloaded face replaces the fallback behind an existing handle.
+	// Keep handles alive until the style walk has revisited every element.
+	m_last_font_valid = false;
+	for(auto& entry : m_fonts)
+		m_container->update_font_metrics(entry.second.font, entry.second.metrics);
+}
+
 litehtml::uint_ptr litehtml::document::get_font( const tchar_t* name, int size, const tchar_t* weight, const tchar_t* style, const tchar_t* decoration, font_metrics* fm )
 {
 	uint64_t start_ms = (style_prof_fast() ? sys_tic_ms(0) : 0);
@@ -837,7 +849,22 @@ int litehtml::document::cvt_units( const tchar_t* str, int fontSize, bool* is_pe
 	return ret;
 }
 
-int litehtml::document::cvt_units( css_length& val, int fontSize, int size ) const
+// CSS Values: one reference inch is 96 CSS px. Keep fractions until
+// the used value is rounded, including the fixed part of calc().
+static float absolute_px(float value, litehtml::css_units units)
+{
+	switch(units)
+	{
+	case litehtml::css_units_in: return value * 96;
+	case litehtml::css_units_cm: return value * 96 / 2.54f;
+	case litehtml::css_units_mm: return value * 96 / 25.4f;
+	case litehtml::css_units_pt: return value * 96 / 72;
+	case litehtml::css_units_pc: return value * 16;
+	default: return value;
+	}
+}
+
+int litehtml::document::cvt_units( css_length& val, int fontSize, int size, uint_ptr font ) const
 {
 	uint64_t start_ms = (style_prof_fast() ? sys_tic_ms(0) : 0);
 	if(val.is_predefined())
@@ -845,6 +872,12 @@ int litehtml::document::cvt_units( css_length& val, int fontSize, int size ) con
 		profile_cvt_units(start_ms);
 		return 0;
 	}
+	// The zero glyph in the resolved face defines ch. Fall back to half
+	// an em only where no font handle or advance is available.
+	auto ch = [&]() {
+		int width = font ? m_container->text_width(_t("0"), font) : 0;
+		return width > 0 ? (float)width : fontSize / 2.0f;
+	};
 	/* Fold a calc() addend held in font/viewport-relative units into the fixed
 	 * px offset now that the font and root sizes are known (e.g. the underline
 	 * bottom:calc(50% - 1.5rem)); px/unitless addends are already in calc_px.
@@ -856,10 +889,6 @@ int litehtml::document::cvt_units( css_length& val, int fontSize, int size ) con
 		switch(val.calc_add_units())
 		{
 		case css_units_em:  px = av * fontSize; break;
-		case css_units_pt:  px = (float) m_container->pt_to_px((int)(av)); break;
-		case css_units_in:  px = (float) m_container->pt_to_px((int)(av * 72)); break;
-		case css_units_cm:  px = (float) m_container->pt_to_px((int)(av * 0.3937 * 72)); break;
-		case css_units_mm:  px = (float) m_container->pt_to_px((int)(av * 0.3937 * 72) / 10); break;
 		case css_units_vw: case css_units_dvw: case css_units_lvw: case css_units_svw:
 			px = (float)((double)m_media.width * (double)av / 100.0); break;
 		case css_units_vh: case css_units_dvh: case css_units_lvh: case css_units_svh:
@@ -875,8 +904,8 @@ int litehtml::document::cvt_units( css_length& val, int fontSize, int size ) con
 				px = (float)(av * root_sz);
 			}
 			break;
-		case css_units_ch:  px = av * fontSize / 2.0f; break;
-		default: px = av; break;
+		case css_units_ch:  px = av * ch(); break;
+		default: px = absolute_px(av, val.calc_add_units()); break;
 		}
 		val.fold_calc_px(px);
 	}
@@ -891,19 +920,11 @@ int litehtml::document::cvt_units( css_length& val, int fontSize, int size ) con
 		val.set_value((float) ret, css_units_px);
 		break;
 	case css_units_pt:
-		ret = m_container->pt_to_px((int) val.val());
-		val.set_value((float) ret, css_units_px);
-		break;
+	case css_units_pc:
 	case css_units_in:
-		ret = m_container->pt_to_px((int) (val.val() * 72));
-		val.set_value((float) ret, css_units_px);
-		break;
 	case css_units_cm:
-		ret = m_container->pt_to_px((int) (val.val() * 0.3937 * 72));
-		val.set_value((float) ret, css_units_px);
-		break;
 	case css_units_mm:
-		ret = m_container->pt_to_px((int) (val.val() * 0.3937 * 72) / 10);
+		ret = (int)std::round(absolute_px(val.val(), val.units()));
 		val.set_value((float) ret, css_units_px);
 		break;
 	case css_units_vw:
@@ -970,9 +991,7 @@ int litehtml::document::cvt_units( css_length& val, int fontSize, int size ) con
 		val.set_value((float) ret, css_units_px);
 		break;
 	case css_units_ch:
-		/* advance of "0"; approximated as half an em, which is what most
-		 * proportional faces measure within a few percent */
-		ret = round_f(val.val() * fontSize / 2);
+		ret = (int)std::round(val.val() * ch());
 		val.set_value((float) ret, css_units_px);
 		break;
 	default:

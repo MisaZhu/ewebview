@@ -503,7 +503,7 @@ int litehtml::element::get_inline_shift_left()
 		{
 			style_display disp = get_display();
 
-			if (disp == display_inline_text || disp == display_inline_block)
+			if (disp == display_inline_text || disp == display_inline_block || disp == display_inline)
 			{
 				element::ptr el = this;
 				while (el_parent && el_parent->get_display() == display_inline)
@@ -547,7 +547,7 @@ int litehtml::element::get_inline_shift_right()
 		{
 			style_display disp = get_display();
 
-			if (disp == display_inline_text || disp == display_inline_block)
+			if (disp == display_inline_text || disp == display_inline_block || disp == display_inline)
 			{
 				element::ptr el = this;
 				while (el_parent && el_parent->get_display() == display_inline)

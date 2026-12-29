@@ -5862,11 +5862,14 @@ bool EWebEngine::processResults()
          * under its CSS family. The port bumps its webfont generation, which
          * invalidates every live font handle (their next measurement or draw
          * re-resolves the family list), so all that is left here is to mark
-         * both documents dirty and let the engine loop re-measure a frame -
-         * no page reload, no cache flush. */
+         * both documents dirty after refreshing the cached fallback metrics. */
         if(result.ok && !result.family.empty() && m_port.font.webfont_add) {
             m_port.font.webfont_add(m_port.font.ud, result.family.c_str(),
                 (const unsigned char*)result.content.data(), (int)result.content.size());
+            if(m_container) m_container->invalidate_font_widths();
+            if(m_buildContainer) m_buildContainer->invalidate_font_widths();
+            if(m_doc) m_doc->refresh_font_metrics();
+            if(m_buildDoc) m_buildDoc->refresh_font_metrics();
             EWEB_LOG("[ewebview] webfont registered: family=%s size=%d\n",
                 result.family.c_str(), (int)result.content.size());
             if(getenv("EWEB_FONTDBG") != nullptr)
