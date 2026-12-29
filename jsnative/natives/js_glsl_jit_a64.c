@@ -1399,6 +1399,10 @@ void glsl_jit_free(void* jp) {
 
 #else /* !__aarch64__: no JIT, the bytecode interpreter stays the fast path */
 
+/* NULL is only reachable through <sys/mman.h> on aarch64, so the stub
+ * branch needs its own declaration source. */
+#include <stddef.h>
+
 void* glsl_jit_compile(glsl_bc* b) { (void)b; return NULL; }
 int glsl_jit_run(void* jp, glsl_bc* b, run_t* r) { (void)jp; (void)b; (void)r; return 1; }
 void glsl_jit_free(void* jp) { (void)jp; }
