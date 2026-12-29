@@ -60,6 +60,7 @@ namespace litehtml
 		typedef const document*	const_ptr;
 	private:
 		element::ptr					m_root;
+		bool                            m_quirks = false;
 		document_container*					m_container;
 		/* Scroll position noted by the embedder before a hit test, so
 		 * position:sticky boxes can be tested where they are pinned (the hit
@@ -180,7 +181,7 @@ namespace litehtml
 		void							draw(uint_ptr hdc, int x, int y, const position* clip);
 		web_color						get_def_color()	{ return m_def_color; }
 		int								cvt_units(const tchar_t* str, int fontSize, bool* is_percent = 0) const;
-		int								cvt_units(css_length& val, int fontSize, int size = 0) const;
+		int								cvt_units(css_length& val, int fontSize, int size = 0, uint_ptr font = 0) const;
 		int								width() const;
 		int								height() const;
 		void							add_stylesheet(const tchar_t* str, const tchar_t* baseurl, const tchar_t* media);
@@ -203,6 +204,8 @@ namespace litehtml
 		 * budget bounds each call. */
 		bool style_detached_subtree(element* el);
 		element::ptr					root();
+		bool quirks_mode() const { return m_quirks; }
+		void refresh_font_metrics();
 		void							set_hit_scroll(int x, int y) { m_hit_scroll_x = x; m_hit_scroll_y = y; }
 		int								get_hit_scroll_x() const { return m_hit_scroll_x; }
 		int								get_hit_scroll_y() const { return m_hit_scroll_y; }

@@ -74,7 +74,7 @@ static bool next_utf8_codepoint(const char*& p, uint32_t& codepoint)
 
     if((c0 & 0xF0) == 0xE0) {
         unsigned char c1 = (unsigned char)p[1];
-        unsigned char c2 = (unsigned char)p[2];
+        unsigned char c2 = c1 ? (unsigned char)p[2] : 0;
         if((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) {
             codepoint = c0;
             ++p;
@@ -89,8 +89,8 @@ static bool next_utf8_codepoint(const char*& p, uint32_t& codepoint)
 
     if((c0 & 0xF8) == 0xF0) {
         unsigned char c1 = (unsigned char)p[1];
-        unsigned char c2 = (unsigned char)p[2];
-        unsigned char c3 = (unsigned char)p[3];
+        unsigned char c2 = c1 ? (unsigned char)p[2] : 0;
+        unsigned char c3 = c2 ? (unsigned char)p[3] : 0;
         if((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) {
             codepoint = c0;
             ++p;
@@ -656,19 +656,31 @@ litehtml::uint_ptr EWebContainer::create_font(const litehtml::tchar_t* faceName,
         return 0;
     }
 
-    if (fm && m_port->font.metrics) {
-        eweb_font_metrics_t m;
-        m_port->font.metrics(m_port->font.ud, fontInfo.font, size, &m);
-        fm->ascent = m.ascent;
-        fm->descent = m.descent;
-        fm->height = m.height;
-        fm->x_height = m.x_height;
+    if (fm) {
+        update_font_metrics((uint_ptr)&fontInfo, *fm);
         fm->draw_spaces = italic == fontStyleItalic || decoration;
     }
 
     m_create_font_calls++;
     m_create_font_ms += (uint32_t)(m_port->clock.tic_ms(m_port->clock.ud) - start_ms);
     return (uint_ptr)&m_fonts[key];
+}
+
+void EWebContainer::invalidate_font_widths()
+{
+    memset(m_char_width_keys, 0, sizeof(m_char_width_keys));
+}
+
+void EWebContainer::update_font_metrics(litehtml::uint_ptr font, litehtml::font_metrics& fm)
+{
+    const auto* info = reinterpret_cast<const EWebFontInfo*>(font);
+    if (!info || !info->font || !m_port->font.metrics) return;
+    eweb_font_metrics_t m;
+    m_port->font.metrics(m_port->font.ud, info->font, info->size, &m);
+    fm.ascent = m.ascent;
+    fm.descent = m.descent;
+    fm.height = m.height;
+    fm.x_height = m.x_height;
 }
 
 void EWebContainer::delete_font(litehtml::uint_ptr hFont)
@@ -711,7 +723,13 @@ int EWebContainer::text_width(const litehtml::tchar_t* text, litehtml::uint_ptr 
      * adjacent inline spans). litehtml caches each text node's width, so this
      * is one call per word per style pass, not per layout query. Single
      * code points (spaces, punctuation) keep the per-glyph cache fast path. */
-    if(m_port->font.text_size && text[1]) {
+    // Count code points, not bytes. A single multi-byte space must use
+    // the same advance metric as a single ASCII space.
+    const char* after_first = text;
+    uint32_t first = 0;
+    bool multiple = text[1] && ((unsigned char)text[0] < 0x80 ||
+        !next_utf8_codepoint(after_first, first) || *after_first);
+    if(m_port->font.text_size && multiple) {
         int tw = 0;
         m_port->font.text_size(m_port->font.ud, fontInfo->font, fontInfo->size, text, &tw, NULL);
         m_text_width_misses++;

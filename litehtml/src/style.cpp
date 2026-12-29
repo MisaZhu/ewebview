@@ -242,6 +242,26 @@ void litehtml::style::add_property( const tchar_t* name, const tchar_t* val, con
 		return;
 	}
 
+	// Expand the text-edge shorthand before cascading the longhands.
+	if(!t_strcmp(name, _t("text-box")))
+	{
+		string_vector tokens;
+		split_string(val, tokens, _t(" \t"));
+		tstring trim, edge;
+		for(const auto& token : tokens)
+		{
+			if(token == _t("trim-start") || token == _t("trim-end") ||
+			   token == _t("trim-both") || token == _t("none"))
+				trim = token;
+			else if(token != _t("normal"))
+				edge += (edge.empty() ? _t("") : _t(" ")) + token;
+		}
+		if(trim.empty()) trim = edge.empty() ? _t("none") : _t("trim-both");
+		add_property(_t("text-box-trim"), trim.c_str(), baseurl, important);
+		add_property(_t("text-box-edge"), edge.empty() ? _t("auto") : edge.c_str(), baseurl, important);
+		return;
+	}
+
 	/* Map CSS logical box properties onto their physical equivalents for the
 	 * only supported writing mode (horizontal-tb / ltr). Modern stylesheets
 	 * space flex rows with e.g. "li + li { margin-inline-start: .5rem }"; the
@@ -465,7 +485,8 @@ void litehtml::style::add_property( const tchar_t* name, const tchar_t* val, con
 				}
 			}
 		}
-	} else if(	!t_strcmp(name, _t("border-left"))	||
+	} else if(	!t_strcmp(name, _t("outline"))	||
+		!t_strcmp(name, _t("border-left"))	||
 		!t_strcmp(name, _t("border-right"))	||
 		!t_strcmp(name, _t("border-top"))	||
 		!t_strcmp(name, _t("border-bottom")) )

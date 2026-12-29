@@ -54,6 +54,7 @@ namespace litehtml
 	{
 		element::ptr m_element;
 	public:
+		element::ptr child() const { return m_element; }
 		block_box(int top, int left, int right) : box(top, left, right)
 		{
 			m_element = 0;
@@ -87,6 +88,7 @@ namespace litehtml
 		text_align				m_text_align;
 		int						m_wrap_right;
 	public:
+		int trim_text(bool start, bool end);
 		line_box(int top, int left, int right, int line_height, font_metrics& fm, text_align align, int wrap_width = 0) : box(top, left, right)
 		{
 			m_height		= 0;

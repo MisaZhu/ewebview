@@ -1476,7 +1476,12 @@ void litehtml::html_tag::apply_stylesheet_own( const litehtml::css& stylesheet )
 			};
 
 			{
-				if(apply & select_match_with_after)
+				if(apply & select_match_first_line)
+				{
+					if(!m_first_line) m_first_line.reset(new style);
+					m_first_line->combine(*sel->m_style, sel->m_specificity);
+					ensure_used_style().m_used = true;
+				} else if(apply & select_match_with_after)
 				{
 					ensure_used_style();
 					element::ptr el = get_element_after();
@@ -1536,6 +1541,7 @@ void litehtml::html_tag::reapply_style_cascade( const litehtml::css& master, con
 	 * list are stale. apply_stylesheet_own rebuilds both; the inline style=
 	 * attribute is not lost - parse_styles re-adds it after every cascade. */
 	m_style.clear();
+	m_first_line.reset();
 	m_used_styles.clear();
 	/* Cascade order mirrors document creation: master sheet, attribute-derived
 	 * properties, then document sheets, so author rules keep beating
@@ -2978,6 +2984,7 @@ void litehtml::html_tag::parse_styles(bool is_reparse)
 			m_overflow = overflow_visible;
 		}
 	}
+	m_flow_root = own_display && !t_strcasecmp(own_display, _t("flow-root"));
 	if(own_display && t_strcasecmp(own_display, _t("inherit")))
 	{
 		m_display = (style_display) value_index(own_display, style_display_strings, display_block);
@@ -3571,8 +3578,8 @@ void litehtml::html_tag::parse_styles(bool is_reparse)
 		}
 	}
 
-	doc->cvt_units(m_css_width, m_font_size);
-	doc->cvt_units(m_css_height, m_font_size);
+	doc->cvt_units(m_css_width, m_font_size, 0, m_font);
+	doc->cvt_units(m_css_height, m_font_size, 0, m_font);
 
 	const tchar_t* own_min_width = get_style_property_own(_t("min-width"));
 	if(own_min_width) {
@@ -3602,8 +3609,10 @@ void litehtml::html_tag::parse_styles(bool is_reparse)
 		css_length_set_predef0(m_css_max_height);
 	}
 	
-	doc->cvt_units(m_css_min_width, m_font_size);
-	doc->cvt_units(m_css_min_height, m_font_size);
+	doc->cvt_units(m_css_min_width, m_font_size, 0, m_font);
+	doc->cvt_units(m_css_min_height, m_font_size, 0, m_font);
+	doc->cvt_units(m_css_max_width, m_font_size, 0, m_font);
+	doc->cvt_units(m_css_max_height, m_font_size, 0, m_font);
 
 	const tchar_t* own_left = get_style_property_own(_t("left"));
 	if(own_left) {
@@ -3633,10 +3642,10 @@ void litehtml::html_tag::parse_styles(bool is_reparse)
 		css_length_set_predef0(m_css_offsets.bottom);
 	}
 
-	doc->cvt_units(m_css_offsets.left, m_font_size);
-	doc->cvt_units(m_css_offsets.right, m_font_size);
-	doc->cvt_units(m_css_offsets.top,		m_font_size);
-	doc->cvt_units(m_css_offsets.bottom,	m_font_size);
+	doc->cvt_units(m_css_offsets.left, m_font_size, 0, m_font);
+	doc->cvt_units(m_css_offsets.right, m_font_size, 0, m_font);
+	doc->cvt_units(m_css_offsets.top,		m_font_size, 0, m_font);
+	doc->cvt_units(m_css_offsets.bottom,	m_font_size, 0, m_font);
 	if(profile_enabled)
 	{
 		parse_style_profile_add(g_parse_style_profile.size_ms, part_start);
@@ -3799,26 +3808,26 @@ void litehtml::html_tag::parse_styles(bool is_reparse)
 		css_length_set_zero(m_css_borders.radius.bottom_left_y);
 	}
 
-	doc->cvt_units(m_css_borders.radius.bottom_left_x,			m_font_size);
-	doc->cvt_units(m_css_borders.radius.bottom_left_y,			m_font_size);
-	doc->cvt_units(m_css_borders.radius.bottom_right_x,			m_font_size);
-	doc->cvt_units(m_css_borders.radius.bottom_right_y,			m_font_size);
-	doc->cvt_units(m_css_borders.radius.top_left_x,				m_font_size);
-	doc->cvt_units(m_css_borders.radius.top_left_y,				m_font_size);
-	doc->cvt_units(m_css_borders.radius.top_right_x,				m_font_size);
-	doc->cvt_units(m_css_borders.radius.top_right_y,				m_font_size);
+	doc->cvt_units(m_css_borders.radius.bottom_left_x,			m_font_size, 0, m_font);
+	doc->cvt_units(m_css_borders.radius.bottom_left_y,			m_font_size, 0, m_font);
+	doc->cvt_units(m_css_borders.radius.bottom_right_x,			m_font_size, 0, m_font);
+	doc->cvt_units(m_css_borders.radius.bottom_right_y,			m_font_size, 0, m_font);
+	doc->cvt_units(m_css_borders.radius.top_left_x,				m_font_size, 0, m_font);
+	doc->cvt_units(m_css_borders.radius.top_left_y,				m_font_size, 0, m_font);
+	doc->cvt_units(m_css_borders.radius.top_right_x,				m_font_size, 0, m_font);
+	doc->cvt_units(m_css_borders.radius.top_right_y,				m_font_size, 0, m_font);
 
-	doc->cvt_units(m_css_text_indent,								m_font_size);
+	doc->cvt_units(m_css_text_indent,								m_font_size, 0, m_font);
 
-	m_margins.left		= doc->cvt_units(m_css_margins.left,		m_font_size);
-	m_margins.right		= doc->cvt_units(m_css_margins.right,		m_font_size);
-	m_margins.top		= doc->cvt_units(m_css_margins.top,		m_font_size);
-	m_margins.bottom	= doc->cvt_units(m_css_margins.bottom,	m_font_size);
+	m_margins.left		= doc->cvt_units(m_css_margins.left,		m_font_size, 0, m_font);
+	m_margins.right		= doc->cvt_units(m_css_margins.right,		m_font_size, 0, m_font);
+	m_margins.top		= doc->cvt_units(m_css_margins.top,		m_font_size, 0, m_font);
+	m_margins.bottom	= doc->cvt_units(m_css_margins.bottom,	m_font_size, 0, m_font);
 
-	m_padding.left		= doc->cvt_units(m_css_padding.left,		m_font_size);
-	m_padding.right		= doc->cvt_units(m_css_padding.right,		m_font_size);
-	m_padding.top		= doc->cvt_units(m_css_padding.top,		m_font_size);
-	m_padding.bottom	= doc->cvt_units(m_css_padding.bottom,	m_font_size);
+	m_padding.left		= doc->cvt_units(m_css_padding.left,		m_font_size, 0, m_font);
+	m_padding.right		= doc->cvt_units(m_css_padding.right,		m_font_size, 0, m_font);
+	m_padding.top		= doc->cvt_units(m_css_padding.top,		m_font_size, 0, m_font);
+	m_padding.bottom	= doc->cvt_units(m_css_padding.bottom,	m_font_size, 0, m_font);
 
 	m_borders.left		= doc->cvt_units(m_css_borders.left.width,	m_font_size);
 	m_borders.right		= doc->cvt_units(m_css_borders.right.width,	m_font_size);
@@ -4220,14 +4229,15 @@ int litehtml::html_tag::get_font_size() const
 
 int litehtml::html_tag::get_base_line()
 {
-	if(is_replaced())
+	if(is_replaced() || (m_display == display_inline_block && m_overflow != overflow_visible))
 	{
 		return 0;
 	}
 	int bl = 0;
 	if(!m_boxes.empty())
 	{
-		bl = m_boxes.back()->baseline() + content_margins_bottom();
+		bl = m_boxes.back()->baseline() + content_margins_bottom() +
+			m_pos.height - m_boxes.back()->bottom();
 	}
 	return bl;
 }
@@ -4865,7 +4875,10 @@ int litehtml::html_tag::select(const css_element_selector& selector, bool apply_
 			}
 			break;
 		case select_pseudo_element:
-			if(i->val == _t("after"))
+			if(i->val == _t("first-line"))
+			{
+				res |= select_match_first_line;
+			} else if(i->val == _t("after"))
 			{
 				res |= select_match_with_after;
 			} else if(i->val == _t("before"))
@@ -6411,7 +6424,7 @@ void litehtml::html_tag::calc_auto_margins(int parent_width)
 			else
 			{
 				m_margins.left = 0;
-				m_margins.right = 0;
+				m_margins.right = parent_width - el_width;
 			}
 		}
 		else if (m_css_margins.left.is_predefined() && !m_css_margins.right.is_predefined())
@@ -6424,7 +6437,6 @@ void litehtml::html_tag::calc_auto_margins(int parent_width)
 		{
 			int el_width = m_pos.width + m_borders.left + m_borders.right + m_padding.left + m_padding.right + m_margins.left;
 			m_margins.right = parent_width - el_width;
-			if (m_margins.right < 0) m_margins.right = 0;
 		}
 	}
 }
@@ -6457,6 +6469,14 @@ void litehtml::html_tag::set_data( const tchar_t* data )
 
 void litehtml::html_tag::get_inline_boxes( position::vector& boxes )
 {
+	if(m_children.empty() && m_display == display_inline && !is_replaced() && m_box && !skip())
+	{
+		position fragment = m_pos;
+		fragment += m_padding;
+		fragment += m_borders;
+		boxes.push_back(fragment);
+		return;
+	}
 	litehtml::box* old_box = 0;
 	position pos;
 	for(auto& el : m_children)
@@ -6477,12 +6497,12 @@ void litehtml::html_tag::get_inline_boxes( position::vector& boxes )
 						boxes.push_back(pos);
 					}
 					old_box		= el->m_box;
-					pos.x		= el->left() + el->margin_left();
+					pos.x		= el->left();
 					pos.y		= el->top() - m_padding.top - m_borders.top;
 					pos.width	= 0;
 					pos.height	= 0;
 				}
-				pos.width	= el->right() - pos.x - el->margin_right() - el->margin_left();
+				pos.width	= el->right() - pos.x;
 				pos.height	= std::max(pos.height, el->height() + m_padding.top + m_padding.bottom + m_borders.top + m_borders.bottom);
 			} else if(el->get_display() == display_inline)
 			{
@@ -7325,6 +7345,30 @@ void litehtml::html_tag::draw_background( uint_ptr hdc, int x, int y, const posi
 			box->x	+= x;
 			box->y	+= y;
 
+			// An inline outline contributes no advance and can remain
+			// visible around a zero-width fragment on a non-phantom line.
+			if(const auto* outline = get_style_property_own(_t("outline-style")))
+			{
+				border edge;
+				edge.style = (border_style)value_index(outline, border_style_strings, border_style_none);
+				css_length w;
+				w.fromString(get_style_property(_t("outline-width"), false, _t("medium")), border_width_strings);
+				edge.width = w.is_predefined() ? 1 + 2 * w.predef() : get_document()->cvt_units(w, m_font_size);
+				edge.color = get_color(_t("outline-color"), false, get_color(_t("color"), true, web_color()));
+				edge.color.alpha = opacity_scale_alpha(edge.color.alpha, m_opacity_cum);
+				if(edge.style > border_style_hidden && edge.width > 0)
+				{
+					position outer = *box;
+					outer.x -= edge.width;
+					outer.y -= edge.width;
+					outer.width += 2 * edge.width;
+					outer.height += 2 * edge.width;
+					borders edges;
+					edges.left = edges.top = edges.right = edges.bottom = edge;
+					if(outer.does_intersect(clip))
+						get_document()->container()->draw_borders(hdc, edges, outer, false);
+				}
+			}
 			if(box->does_intersect(clip))
 			{
 				content_box = *box;
@@ -7455,7 +7499,7 @@ int litehtml::html_tag::place_element(const element::ptr &el, int max_width)
 		 * generic render_inline only walks children, and element::render_inline
 		 * is an empty stub for leaves, so routing a replaced leaf there left it
 		 * zero-sized forever. Fall through to the line placement below. */
-		if(!el->is_replaced())
+		if(!el->is_replaced() && el->get_children_count())
 		{
 			return el->render_inline(this, max_width);
 		}
@@ -7588,10 +7632,22 @@ int litehtml::html_tag::place_element(const element::ptr &el, int max_width)
 
 			switch(el->get_display())
 			{
+			case display_inline:
+				if(!el->is_replaced())
+				{
+					// An empty inline still contributes its inline-axis edges.
+					// Its block-axis margins do not enter the line height.
+					el->calc_outlines(max_width);
+					font_metrics fm;
+					el->get_font(&fm);
+					el->m_pos.width = 0;
+					el->m_pos.height = fm.height;
+					break;
+				}
+				// fall through
 			case display_inline_block:
 			case display_inline_grid:
 			case display_inline_flex:
-			case display_inline:	/* replaced inline only, see place_element head */
 				ret_width = el->render(line_ctx.left, line_ctx.top, line_ctx.right);
 				break;
 			case display_block:		
@@ -7654,7 +7710,7 @@ int litehtml::html_tag::place_element(const element::ptr &el, int max_width)
 				pre_margin = el->margin_top();
 				if(m_boxes.size() == 1)
 				{
-					if(collapse_top_margin() && m_overflow == overflow_visible)
+					if(collapse_top_margin() && m_overflow == overflow_visible && !m_flow_root)
 					{
 						margin_shift = pre_margin;
 					}
@@ -7709,7 +7765,7 @@ int litehtml::html_tag::place_element(const element::ptr &el, int max_width)
 				int new_shift = 0;
 				if(m_boxes.size() == 1)
 				{
-					if(collapse_top_margin() && m_overflow == overflow_visible)
+					if(collapse_top_margin() && m_overflow == overflow_visible && !m_flow_root)
 					{
 						new_shift = post_margin;
 					}
@@ -8086,7 +8142,8 @@ litehtml::element_float litehtml::html_tag::get_float() const
 
 bool litehtml::html_tag::is_floats_holder() const
 {
-	if(	m_display == display_inline_block || 
+	if(	m_flow_root ||
+		m_display == display_inline_block ||
 		m_display == display_inline_flex || 
 		m_display == display_flex || 
 		m_display == display_grid || 
@@ -8433,6 +8490,19 @@ litehtml::visibility litehtml::html_tag::get_visibility() const
 	return m_visibility;
 }
 
+int litehtml::html_tag::first_line_baseline() const
+{
+	if(!m_boxes.empty())
+	{
+		const auto& first = m_boxes.front();
+		if(first->get_type() == box_line) return first->bottom() - first->baseline();
+		auto child = static_cast<block_box*>(first.get())->child();
+		if(child && child->is_html_tag() && !child->is_replaced())
+			return child->m_pos.y + static_cast<html_tag*>(child)->first_line_baseline();
+	}
+	return m_font_metrics.ascent + (line_height() - m_font_metrics.height) / 2;
+}
+
 void litehtml::html_tag::draw_list_marker( uint_ptr hdc, const position &pos )
 {
 	list_marker lm;
@@ -8450,12 +8520,30 @@ void litehtml::html_tag::draw_list_marker( uint_ptr hdc, const position &pos )
 	}
 
 
-	int ln_height	= line_height();
+	// Outside markers sit next to the border box and share the first
+	// line's baseline, including any trimming of that line's leading.
+	int baseline = first_line_baseline();
 	int sz_font		= get_font_size();
 	lm.pos.x		= pos.x;
+	if(m_list_style_position == list_style_position_outside)
+		lm.pos.x -= m_padding.left + m_borders.left;
+	lm.color = get_color(_t("color"), true, web_color(0, 0, 0));
+	const tstring type = get_style_property(_t("list-style-type"), true, _t("disc"));
+	if(lm.image.empty() && type.size() >= 2 && (type.front() == '"' || type.front() == '\'') &&
+		type.front() == type.back())
+	{
+		tstring text = type.substr(1, type.size() - 2);
+		auto* container = get_document()->container();
+		lm.pos.width = container->text_width(text.c_str(), m_font);
+		lm.pos.height = m_font_metrics.height;
+		lm.pos.y = pos.y + baseline - m_font_metrics.ascent;
+		if(m_list_style_position == list_style_position_outside) lm.pos.x -= lm.pos.width;
+		container->draw_text(hdc, text.c_str(), m_font, lm.color, lm.pos);
+		return;
+	}
 	lm.pos.width	= sz_font	- sz_font * 2 / 3;
 	lm.pos.height	= sz_font	- sz_font * 2 / 3;
-	lm.pos.y		= pos.y		+ ln_height / 2 - lm.pos.height / 2;
+	lm.pos.y		= pos.y + baseline - m_font_metrics.x_height / 2 - lm.pos.height / 2;
 
 	if(img_size.width && img_size.height)
 	{
@@ -8476,7 +8564,6 @@ void litehtml::html_tag::draw_list_marker( uint_ptr hdc, const position &pos )
 		lm.pos.x -= sz_font;
 	}
 
-	lm.color = get_color(_t("color"), true, web_color(0, 0, 0));
 	lm.marker_type = m_list_style_type;
 	get_document()->container()->draw_list_marker(hdc, lm);
 }
@@ -9686,6 +9773,7 @@ void litehtml::html_tag::remove_before_after()
 
 void litehtml::html_tag::reset_cascade_state()
 {
+	m_first_line.reset();
 	clear_style_property_cache();
 	m_style.clear();
 	m_used_styles.clear();
@@ -9734,6 +9822,7 @@ void litehtml::html_tag::clear_style_property_cache() const
 
 bool litehtml::html_tag::have_inline_child() const
 {
+	if(m_margins.left || m_margins.right || m_borders.width() || m_padding.width()) return true;
 	if(!m_children.empty())
 	{
 		for(const auto& el : m_children)
@@ -9747,8 +9836,21 @@ bool litehtml::html_tag::have_inline_child() const
 	return false;
 }
 
+litehtml::web_color litehtml::html_tag::first_line_color(const box* line, web_color color)
+{
+	// Resolve the paint-only pseudo after wrapping, never by changing the
+	// style of a whole text node or inserting a synthetic inline element.
+	if(m_first_line && !m_boxes.empty() && m_boxes.front().get() == line)
+	{
+		if(const auto* value = m_first_line->get_property(_t("color")))
+			return resolve_color_value(value, color);
+	}
+	return color;
+}
+
 void litehtml::html_tag::refresh_styles()
 {
+	m_first_line.reset();
 	clear_style_property_cache();
 	if(used_styles_have_before_after(m_used_styles))
 	{
@@ -9782,7 +9884,15 @@ void litehtml::html_tag::refresh_styles()
 
 			if(apply != select_no_match)
 			{
-				if(apply & select_match_pseudo_class)
+				if(apply & select_match_first_line)
+				{
+					if(!(apply & select_match_pseudo_class) || select(*usel.m_selector, true))
+					{
+						if(!m_first_line) m_first_line.reset(new style);
+						m_first_line->combine(*usel.m_selector->m_style, usel.m_selector->m_specificity);
+						usel.m_used = true;
+					}
+				} else if(apply & select_match_pseudo_class)
 				{
 					if(select(*usel.m_selector, true))
 					{
@@ -10255,6 +10365,106 @@ int litehtml::html_tag::render_multicol(const std::vector<element::ptr>& kids, i
 	return height;
 }
 
+// A run of empty blocks connects the margins on both sides into a
+// single adjoining set (CSS 2.1 8.3.1). Only after layout do we know
+// which blocks were actually empty and which whitespace produced a line.
+void litehtml::html_tag::resolve_margin_runs()
+{
+	const auto* trim = get_style_property_own(_t("margin-trim"));
+	bool start = false, end = false;
+	if(trim)
+	{
+		string_vector tokens;
+		split_string(trim, tokens, _t(" \t"));
+		for(const auto& value : tokens)
+		{
+			if(!t_strcasecmp(value.c_str(), _t("block"))) start = end = true;
+			if(!t_strcasecmp(value.c_str(), _t("block-start"))) start = true;
+			if(!t_strcasecmp(value.c_str(), _t("block-end"))) end = true;
+		}
+	}
+	const size_t count = m_boxes.size();
+	auto block = [&](size_t i) -> element::ptr {
+		if(i >= count || m_boxes[i]->get_type() != box_block) return nullptr;
+		return static_cast<block_box*>(m_boxes[i].get())->child();
+	};
+	auto through = [](element::ptr el) {
+		return el && el->is_html_tag() && el->get_display() == display_block && !el->is_replaced() &&
+			el->get_clear() == clear_none && !el->is_floats_holder() &&
+			el->height() == el->margin_top() + el->margin_bottom() &&
+			static_cast<html_tag*>(el)->m_boxes.empty();
+	};
+	int shift = 0;
+	for(size_t i = 0; i <= count; )
+	{
+		size_t j = i;
+		while(through(block(j))) ++j;
+		const int old_bottom = j < count ? m_boxes[j]->bottom() : 0;
+		const bool discard = (!i && start) || (j == count && end);
+		auto next = block(j);
+		// A trailing zero-margin block must keep its static position after
+		// the previous margin, e.g. for positioned descendants anchored to it.
+		bool merge = j != i && next;
+		for(size_t k = i; !merge && k < j; ++k)
+			merge = block(k)->margin_top() || block(k)->margin_bottom();
+		if((merge || discard) && (!next || next->get_clear() == clear_none))
+		{
+			auto prev = i ? block(i - 1) : nullptr;
+			int positive = 0, negative = 0;
+			auto absorb = [&](int& margin) {
+				positive = std::max(positive, margin);
+				negative = std::min(negative, margin);
+				margin = 0;
+			};
+			// Change used margins only. calc_outlines restores specified
+			// margins on the next reflow, including shrink-to-fit passes.
+			if(prev) absorb(prev->m_margins.bottom);
+			for(size_t k = i; k < j; ++k)
+			{
+				auto el = block(k);
+				el->m_pos.y -= el->margin_top();
+				absorb(el->m_margins.top);
+				absorb(el->m_margins.bottom);
+			}
+			if(next)
+			{
+				next->m_pos.y -= next->margin_top();
+				absorb(next->m_margins.top);
+			}
+			int y = i ? m_boxes[i - 1]->bottom() : 0;
+			if(!discard)
+			{
+				// Expose the collapsed set once, on the edge that can
+				// adjoin the parent, even when min-height blocks the end.
+				const int margin = positive + negative;
+				if(j == count && i)
+					block(j - 1)->m_margins.bottom = margin;
+				else
+				{
+					block(i)->m_margins.top = margin;
+					block(i)->m_pos.y += margin;
+					if(!i && collapse_top_margin() && m_overflow == overflow_visible && !m_flow_root)
+						y -= margin;
+				}
+			}
+			for(size_t k = i; k < j; ++k)
+			{
+				m_boxes[k]->y_shift(y - m_boxes[k]->top());
+				y = m_boxes[k]->bottom();
+			}
+			if(j < count) shift = y - m_boxes[j]->top();
+		}
+		if(j < count)
+		{
+			if(shift) m_boxes[j]->y_shift(shift);
+			// Removing a non-collapsed start margin changes the box's
+			// height as well as its origin. Propagate the entire delta.
+			shift = m_boxes[j]->bottom() - old_bottom;
+		}
+		i = j + 1;
+	}
+}
+
 int litehtml::html_tag::render_box(int x, int y, int max_width, bool second_pass /*= false*/)
 {
 	int parent_width = max_width;
@@ -10583,6 +10793,21 @@ int litehtml::html_tag::render_box(int x, int y, int max_width, bool second_pass
 	}
 
 	finish_last_box(true);
+	resolve_margin_runs();
+	const auto* trim = get_style_property_own(_t("text-box-trim"));
+	if(trim && !m_boxes.empty())
+	{
+		const auto* edge = get_style_property(_t("text-box-edge"), true, _t("auto"));
+		const bool text = !t_strcasecmp(edge, _t("text")) || !t_strcasecmp(edge, _t("auto"));
+		bool both = !t_strcasecmp(trim, _t("trim-both"));
+		if(text && (both || !t_strcasecmp(trim, _t("trim-start"))) && m_boxes.front()->get_type() == box_line)
+		{
+			int cut = static_cast<line_box*>(m_boxes.front().get())->trim_text(true, false);
+			for(size_t i = 1; i < m_boxes.size(); ++i) m_boxes[i]->y_shift(-cut);
+		}
+		if(text && (both || !t_strcasecmp(trim, _t("trim-end"))) && m_boxes.back()->get_type() == box_line)
+			static_cast<line_box*>(m_boxes.back().get())->trim_text(false, true);
+	}
 
 	if (block_width.is_default() && is_inline_box())
 	{
@@ -10598,7 +10823,7 @@ int litehtml::html_tag::render_box(int x, int y, int max_width, bool second_pass
 	{
 		/* A BFC root (overflow other than visible) keeps its children's margins
 		 * inside; see the matching check in place_element. */
-		bool bfc_root = m_overflow != overflow_visible;
+		bool bfc_root = m_overflow != overflow_visible || m_flow_root;
 		if (collapse_top_margin() && !bfc_root)
 		{
 			int old_top = m_margins.top;
@@ -10608,7 +10833,8 @@ int litehtml::html_tag::render_box(int x, int y, int max_width, bool second_pass
 				update_floats(m_margins.top - old_top, this);
 			}
 		}
-		if (collapse_bottom_margin() && !bfc_root)
+		if (collapse_bottom_margin() && !bfc_root && m_css_height.is_predefined() &&
+			m_css_min_height.val() == 0)
 		{
 			m_margins.bottom = std::max(m_boxes.back()->bottom_margin(), m_margins.bottom);
 			m_pos.height = m_boxes.back()->bottom() - m_boxes.back()->bottom_margin();
@@ -10711,10 +10937,12 @@ int litehtml::html_tag::render_box(int x, int y, int max_width, bool second_pass
 	 * 64px card) clamped to its 20px available and its white digits painted on
 	 * the white card outside the 20px orange pill, i.e. invisible. */
 	bool intrinsic_width = m_css_width.is_predefined() && m_css_width.predef() > 0;
-	bool shrink_to_fit = m_display == display_inline_block ||
-		intrinsic_width ||
+	// A definite inline-block width is not a shrink-to-fit constraint.
+	// Unbreakable content may overflow it without widening the box.
+	bool shrink_to_fit = intrinsic_width ||
 		(m_css_width.is_predefined() &&
-		(m_float != float_none ||
+		(m_display == display_inline_block ||
+		m_float != float_none ||
 		m_display == display_table ||
 		m_el_position == element_position_absolute ||
 		m_el_position == element_position_fixed

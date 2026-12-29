@@ -1,5 +1,6 @@
 #include "html.h"
 #include "box.h"
+#include "document.h"
 #include "html_tag.h"
 
 
@@ -147,8 +148,13 @@ void litehtml::line_box::add_element(const element::ptr &el)
 
 void litehtml::line_box::finish(bool last_box)
 {
-	if( is_empty() || (!is_empty() && last_box && is_break_only()) )
+	if(is_empty())
 	{
+		for(const auto& el : m_items)
+		{
+			el->m_skip = true;
+			el->m_box = nullptr;
+		}
 		m_height = 0;
 		return;
 	}
@@ -167,9 +173,6 @@ void litehtml::line_box::finish(bool last_box)
 			break;
 		}
 	}
-
-	int base_line	= m_font_metrics.base_line();
-	int line_height = m_line_height;
 
 	int add_x = 0;
 	switch(m_text_align)
@@ -190,143 +193,130 @@ void litehtml::line_box::finish(bool last_box)
 		add_x = 0;
 	}
 
-	m_height = 0;
-	// find line box baseline and line-height
+	// Coordinates here are relative to the common baseline. Each run has
+	// its own half-leading, which may be negative. Combining the tallest
+	// font with the largest line-height loses mixed-font ascents/descents.
+	auto ascent = [](const font_metrics& fm, int height) {
+		int leading = height - fm.height;
+		return fm.ascent + (leading - (leading < 0 ? 1 : 0)) / 2;
+	};
+	int above = ascent(m_font_metrics, m_line_height);
+	int below = m_line_height - above;
+	const bool quirks = m_items.front()->get_document()->quirks_mode();
+	bool has_baseline = !quirks;
+	int top_height = 0, bottom_height = 0, center_height = 0;
+
+	// Top/bottom and baseline-shift:center align to the final line box,
+	// not the partially constructed line at their source-order position.
+	struct aligned_item {
+		element::ptr el;
+		int height, inset;
+		vertical_align align;
+		bool center;
+	};
+	std::vector<aligned_item> deferred;
 	for(const auto& el : m_items)
 	{
-		if(el->get_display() == display_inline_text)
-		{
-			font_metrics fm;
-			el->get_font(&fm);
-			base_line	= std::max(base_line,	fm.base_line());
-			line_height = std::max(line_height, el->line_height());
-			m_height = std::max(m_height, fm.height);
-		}
+		if(el->m_skip && !el->is_break()) continue;
+		if(quirks && el->is_break() && !is_break_only()) continue;
 		el->m_pos.x += add_x;
-	}
 
-	if(m_height)
-	{
-		base_line += (line_height - m_height) / 2;
-	}
-
-	/* strut_h = the tallest font box on the line (half-leading is measured
-	 * against it). When CSS line-height exceeds the font box (generous
-	 * leading) the baseline anchor below must stay tied to the font box,
-	 * not to line_height, or every glyph sinks by one full leading and its
-	 * descent spills into the next block - whose background then paints
-	 * over the slice (the "half-cut list rows" artifact). */
-	int strut_h = m_height;
-	m_height = line_height;
-	int lead = line_height - strut_h;
-	if(lead < 0) lead = 0;
-
-	int y1	= 0;
-	int y2	= m_height;
-
-	for (const auto& el : m_items)
-	{
-		if(el->get_display() == display_inline_text)
+		bool text = el->get_display() == display_inline_text;
+		auto owner = text ? el->parent() : el;
+		if(text && owner && owner->get_display() != display_inline) owner = nullptr;
+		auto align = owner ? owner->get_vertical_align() : va_baseline;
+		const auto* shift = owner ? owner->get_style_property_own(_t("baseline-shift")) : nullptr;
+		bool center = shift && !t_strcasecmp(shift, _t("center"));
+		int height, inset, baseline;
+		if(text || el->is_break() || (el->get_display() == display_inline && !el->is_replaced()))
 		{
 			font_metrics fm;
 			el->get_font(&fm);
-			/* base_line() is the (negative) descent, i.e. the baseline sits at
-			 * m_height + base_line from the line top; the text box top is that
-			 * minus the ascent. Subtracting base_line instead pushed every glyph
-			 * 2*|descent| below its line box, so overflow:hidden ancestors sliced
-			 * the bottoms off (GitHub directory rows, table headers).
-			 * -lead re-anchors the baseline to the font strut instead of the
-			 * (possibly taller) line box; it is 0 for line-height:normal so
-			 * those pages keep today's geometry exactly. */
-			el->m_pos.y = m_height + base_line - fm.ascent - lead;
-		} else
-		{
-			switch(el->get_vertical_align())
-			{
-			case va_super:
-			case va_sub:
-			case va_baseline:
-				el->m_pos.y = m_height - base_line - el->height() + el->get_base_line() + el->content_margins_top();
-				break;
-			case va_top:
-				el->m_pos.y = y1 + el->content_margins_top();
-				break;
-			case va_text_top:
-				el->m_pos.y = m_height - base_line - m_font_metrics.ascent + el->content_margins_top();
-				break;
-			case va_middle:
-				el->m_pos.y = m_height - base_line - m_font_metrics.x_height / 2 - el->height() / 2 + el->content_margins_top();
-				break;
-			case va_bottom:
-				el->m_pos.y = y2 - el->height() + el->content_margins_top();
-				break;
-			case va_text_bottom:
-				el->m_pos.y = m_height - base_line + m_font_metrics.descent - el->height() + el->content_margins_top();
-				break;
-			}
-			y1 = std::min(y1, el->top());
-			y2 = std::max(y2, el->bottom());
+			height = el->line_height();
+			baseline = ascent(fm, height);
+			inset = baseline - fm.ascent;
 		}
+		else
+		{
+			height = el->height();
+			inset = el->content_margins_top();
+			baseline = height - el->get_base_line();
+		}
+		if(center || align == va_top || align == va_bottom)
+		{
+			int& limit = center ? center_height : align == va_top ? top_height : bottom_height;
+			limit = std::max(limit, height);
+			deferred.push_back({el, height, inset, align, center});
+			continue;
+		}
+		int top = -baseline;
+		switch(align)
+		{
+		case va_text_top: top = -m_font_metrics.ascent; break;
+		case va_text_bottom: top = m_font_metrics.height - m_font_metrics.ascent - height; break;
+		case va_middle: top = -(m_font_metrics.x_height + height) / 2; break;
+		case va_super: top -= m_font_metrics.x_height; break;
+		case va_sub: top += m_font_metrics.x_height / 2; break;
+		default: break;
+		}
+		el->m_pos.y = top + inset;
+		above = has_baseline ? std::max(above, -top) : -top;
+		below = has_baseline ? std::max(below, top + height) : top + height;
+		has_baseline = true;
 	}
-
-	css_offsets offsets;
-
-	for (const auto& el : m_items)
+	if(!has_baseline) above = below = 0;
+	below = std::max(below, top_height - above);
+	above = std::max(above, bottom_height - below);
+	int extra = std::max(0, center_height - above - below);
+	above += extra / 2;
+	below += extra - extra / 2;
+	m_height = above + below;
+	m_baseline = below; // distance from the bottom, as used by inline-block
+	for(const auto& item : deferred)
 	{
-		el->m_pos.y -= y1;
-		el->m_pos.y += m_box_top;
-		if(el->get_display() != display_inline_text)
-		{
-			switch(el->get_vertical_align())
-			{
-			case va_top:
-				el->m_pos.y = m_box_top + el->content_margins_top();
-				break;
-			case va_bottom:
-				el->m_pos.y = m_box_top + (y2 - y1) - el->height() + el->content_margins_top();
-				break;
-			case va_baseline:
-				//TODO: process vertical align "baseline"
-				break;
-			case va_middle:
-				//TODO: process vertical align "middle"
-				break;
-			case va_sub:
-				//TODO: process vertical align "sub"
-				break;
-			case va_super:
-				//TODO: process vertical align "super"
-				break;
-			case va_text_bottom:
-				//TODO: process vertical align "text-bottom"
-				break;
-			case va_text_top:
-				//TODO: process vertical align "text-top"
-				break;
-			}
-		}
-
+		int offset = item.center ? (m_height - item.height) / 2 :
+			item.align == va_top ? 0 : m_height - item.height;
+		item.el->m_pos.y = offset + item.inset - above;
+	}
+	for(const auto& el : m_items)
+	{
+		if(el->m_skip) continue;
+		el->m_pos.y += m_box_top + above;
 		el->apply_relative_shift(m_box_right - m_box_left);
 	}
-	m_height = y2 - y1;
-	m_baseline = (base_line - y1) - (m_height - line_height);
+}
+
+int litehtml::line_box::trim_text(bool start, bool end)
+{
+	// Trim to the root inline's text edges, preserving ink overflow and
+	// the relative placement of all baseline- and edge-aligned boxes.
+	const int before = start ? m_height - m_baseline - m_font_metrics.ascent : 0;
+	const int after = end ? m_baseline - (m_font_metrics.height - m_font_metrics.ascent) : 0;
+	if(before)
+		for(const auto& el : m_items) el->m_pos.y -= before;
+	m_height -= before + after;
+	m_baseline -= after;
+	return before + after;
 }
 
 bool litehtml::line_box::can_hold(const element::ptr &el, white_space ws)
 {
 	if(!el->is_inline_box()) return false;
 
-	if(el->is_break())
-	{
-		return false;
-	}
+	// A forced break terminates its own line, including a leading or
+	// consecutive break. The next run starts a fresh line.
+	if(!m_items.empty() && m_items.back()->is_break()) return false;
+	if(el->is_break()) return true;
 
 	if(ws == white_space_nowrap || ws == white_space_pre)
 	{
 		return true;
 	}
 
-	if(m_box_left + m_width + el->width() + el->get_inline_shift_left() + el->get_inline_shift_right() > m_wrap_right)
+	// A negative end margin moves the next cursor, but does not make
+	// room for the preceding glyphs when choosing a soft wrap.
+	if(m_box_left + m_width + el->width() + el->get_inline_shift_left() +
+		std::max(0, el->get_inline_shift_right()) > m_wrap_right)
 	{
 		return false;
 	}
@@ -355,7 +345,12 @@ bool litehtml::line_box::is_empty()
 	if(m_items.empty()) return true;
 	for (auto i = m_items.rbegin(); i != m_items.rend(); i++)
 	{
-		if(!(*i)->m_skip || (*i)->is_break())
+		auto el = *i;
+		if(el->get_display() == display_inline && !el->is_replaced() &&
+			!el->margin_left() && !el->margin_right() && !el->m_padding.width() &&
+			!el->m_borders.width() && !el->get_inline_shift_left() && !el->get_inline_shift_right())
+			continue;
+		if(!el->m_skip || el->is_break())
 		{
 			return false;
 		}
@@ -394,20 +389,9 @@ void litehtml::line_box::y_shift( int shift )
 
 bool litehtml::line_box::is_break_only()
 {
-	if(m_items.empty()) return true;
-
-	if(m_items.front()->is_break())
-	{
-		for (auto& el : m_items)
-		{
-			if(!el->m_skip)
-			{
-				return false;
-			}
-		}
-		return true;
-	}
-	return false;
+	for(const auto& el : m_items)
+		if(!el->m_skip) return false;
+	return true;
 }
 
 void litehtml::line_box::new_width( int left, int right, elements_vector& els )
@@ -427,7 +411,7 @@ void litehtml::line_box::new_width( int left, int right, elements_vector& els )
 
 			if(!el->m_skip)
 			{
-				if(m_box_left + m_width + el->width() + el->get_inline_shift_right() + el->get_inline_shift_left() > m_wrap_right)
+				if(m_box_left + m_width + el->width() + std::max(0, el->get_inline_shift_right()) + el->get_inline_shift_left() > m_wrap_right)
 				{
 					remove_begin = i;
 					break;

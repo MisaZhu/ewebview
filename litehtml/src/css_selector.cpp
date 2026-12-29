@@ -285,7 +285,7 @@ void litehtml::css_element_selector::parse( const tstring& txt )
 					attribute.val = css_unescape(raw);
 					litehtml::lcase(attribute.val);
 				}
-				if(attribute.val == _t("after") || attribute.val == _t("before"))
+				if(attribute.val == _t("after") || attribute.val == _t("before") || attribute.val == _t("first-line"))
 				{
 					attribute.condition	= select_pseudo_element;
 				} else
